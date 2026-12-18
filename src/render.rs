@@ -974,17 +974,27 @@ impl Renderer {
                 if let Some(o) = &d.live.ollama {
                     segs.extend(ollama_segments(o, d.perf.phase != Phase::Idle));
                 }
+                if let Some(h) = &d.live.hyperflare {
+                    segs.extend(hyperflare_segments(h));
+                }
                 if let Some(g) = &m.gguf {
-                    segs.push((4, vec![Span::styled(g.architecture.clone(), st(pal::TEXT))]));
+                    if !g.architecture.is_empty() {
+                        segs.push((4, vec![Span::styled(g.architecture.clone(), st(pal::TEXT))]));
+                    }
+                    // A Hyperflare core alone knows its layers, not its heads.
                     segs.push((
                         5,
-                        vec![
-                            Span::styled(
-                                format!("{}L × {}H", g.n_layers, g.n_heads),
-                                st(pal::TEXT),
-                            ),
-                            Span::styled(format!(" ({} KV)", g.n_kv_heads), st(pal::TEXT_DIM)),
-                        ],
+                        if g.n_heads == 0 {
+                            vec![Span::styled(format!("{}L", g.n_layers), st(pal::TEXT))]
+                        } else {
+                            vec![
+                                Span::styled(
+                                    format!("{}L × {}H", g.n_layers, g.n_heads),
+                                    st(pal::TEXT),
+                                ),
+                                Span::styled(format!(" ({} KV)", g.n_kv_heads), st(pal::TEXT_DIM)),
+                            ]
+                        },
                     ));
                     if let Some(lp) = g.layer_loop {
                         segs.push((
@@ -4514,6 +4524,12 @@ impl Renderer {
                     None => badge.to_string(),
                 }
             }
+            // A Hyperflare server that released its GPU memory.
+            None if p.phase == Phase::Idle
+                && m.live.hyperflare.as_ref().is_some_and(|h| h.sleeping) =>
+            {
+                "asleep".to_string()
+            }
             _ => badge.to_string(),
         };
         let counters = counters_of(ps);
@@ -5301,10 +5317,26 @@ impl Renderer {
             .detected
             .and_then(|m| m.tensors.as_ref())
             .is_some_and(|t| t.estimated);
-        let right_txt = if layout.known {
+        // Hyperflare: the core's payload sizes, and the bytes per step it
+        // declares.
+        let flare = d.live.hyperflare.is_some();
+        let sized = d.detected.is_some_and(|m| m.tensors.is_some());
+        let right_txt = if layout.known && flare && !sized {
             format!(
-                "{} {:.1} GB · {:.1} GB per step · {}",
-                if est {
+                " {:.1} GB per step as the core declares · {}",
+                layout.active_bytes as f32 / 1e9,
+                if unified {
+                    "all in the unified pool "
+                } else {
+                    "all in VRAM "
+                }
+            )
+        } else if layout.known {
+            format!(
+                "{} {:.1} GB · {:.1} GB per step{} · {}",
+                if flare {
+                    " est from core payloads:".to_string()
+                } else if est {
                     " est from safetensors:".to_string()
                 } else {
                     format!(
@@ -5317,6 +5349,7 @@ impl Renderer {
                 },
                 layout.total_bytes as f32 / 1e9,
                 layout.active_bytes as f32 / 1e9,
+                if flare { " declared" } else { "" },
                 if layout.cpu_bytes > layout.total_bytes / 50 {
                     format!("{} on CPU ", fmt_cpu_side(layout).replace('G', " GB"))
                 } else if unified {
@@ -5325,6 +5358,8 @@ impl Renderer {
                     "all in VRAM ".into()
                 }
             )
+        } else if flare {
+            " the core declares no bytes per step: RAM / VRAM streams unknown ".into()
         } else {
             " no tensor table: RAM / VRAM streams unknown ".into()
         };
@@ -5591,7 +5626,12 @@ impl Renderer {
         };
         let title = " ◆ BOTTLENECK ";
         let layout = &d.perf.bw.layout;
-        let note_text = if !layout.known {
+        let flare = d.live.hyperflare.is_some();
+        let note_text = if flare && !layout.known {
+            " RAM / VRAM streams need the bytes per step the core declares "
+        } else if flare {
+            " RAM / VRAM streams = bytes per step as the core declares × steps per s "
+        } else if !layout.known {
             " RAM / VRAM streams need a GGUF or safetensors tensor table "
         } else if d
             .detected
@@ -6330,6 +6370,35 @@ fn vision_label(v: &Vision, gpus: &[GpuStats]) -> Option<(String, Option<String>
 /// Ollama daemon or legacy runner.
 fn counters_of(ps: Option<&ollama::Status>) -> bool {
     ps.map_or(true, |o| o.counters)
+}
+
+/// Hyperflare's own state in the header: asleep (its GPU memory released
+/// until a request or `POST /v1/wake_up` brings it back), and requests
+/// waiting for a model slot or to be readmitted.
+fn hyperflare_segments(h: &crate::hyperflare::Status) -> Vec<(u8, Vec<Span<'static>>)> {
+    let st = |rgb| Style::default().fg(pal::c(rgb));
+    let mut segs = Vec::new();
+    if h.sleeping {
+        segs.push((
+            9,
+            vec![Span::styled(
+                "asleep",
+                st(pal::AMBER).add_modifier(Modifier::BOLD),
+            )],
+        ));
+    }
+    let waiting = h.pending + h.parked;
+    if waiting > 0 {
+        let mut seg = vec![Span::styled(format!("{waiting} queued"), st(pal::AMBER))];
+        if h.slots > 0 {
+            seg.push(Span::styled(
+                format!(" ({}/{} slots busy)", h.active, h.slots),
+                st(pal::TEXT_DIM),
+            ));
+        }
+        segs.push((7, seg));
+    }
+    segs
 }
 
 /// Header segments for an Ollama model, with their keep priorities: when

@@ -752,6 +752,7 @@ impl VllmAdapter {
             engine_label: None,
             engine_threads: None,
             phase_unknown: false,
+            hyperflare: None,
         };
 
         let spec = spec_active.then(|| SpecMetrics {

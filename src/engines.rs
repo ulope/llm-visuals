@@ -10,7 +10,7 @@
 use std::path::Path;
 
 /// A token's file name, lower-cased, without `.exe`; either separator.
-fn base(token: &str) -> String {
+pub(crate) fn base(token: &str) -> String {
     let b = token
         .rsplit(['/', '\\'])
         .next()
@@ -19,13 +19,13 @@ fn base(token: &str) -> String {
     b.strip_suffix(".exe").map(str::to_string).unwrap_or(b)
 }
 
-fn tokens(cmdline: &str) -> Vec<&str> {
+pub(crate) fn tokens(cmdline: &str) -> Vec<&str> {
     cmdline.split_whitespace().collect()
 }
 
 /// argv[0]'s base name, or the script an interpreter runs (`python
 /// /venv/bin/lmdeploy serve …`, `python -m lmdeploy serve …`).
-fn program(toks: &[&str]) -> Option<String> {
+pub(crate) fn program(toks: &[&str]) -> Option<String> {
     let first = base(toks.first()?);
     if !first.starts_with("python") {
         return Some(first);
@@ -209,6 +209,7 @@ pub fn default_port(engine: &str) -> Option<u16> {
         "mistralrs" => 1234,
         "tgi" => 3000,
         "mlx_lm" => 8080,
+        "hyperflare" => crate::hyperflare::DEFAULT_PORT,
         _ => return None,
     })
 }

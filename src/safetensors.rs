@@ -88,7 +88,7 @@ fn shard_files(dir: &Path) -> Vec<PathBuf> {
 
 /// Read one shard's header: (name, byte size) per tensor. Payload bytes are
 /// never touched — the read stops at the header JSON.
-fn read_shard(path: &Path) -> Result<Vec<(String, u64)>, String> {
+pub(crate) fn read_shard(path: &Path) -> Result<Vec<(String, u64)>, String> {
     let file_len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
     let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut len_buf = [0u8; 8];

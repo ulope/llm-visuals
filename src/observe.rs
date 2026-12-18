@@ -171,6 +171,9 @@ pub struct LiveStats {
     /// by what the server reports. A property of the server: set on every
     /// poll.
     pub phase_unknown: bool,
+    /// Hyperflare's own state: asleep, requests queued for a slot, the
+    /// weight bytes a decode step reads. `None` for other engines.
+    pub hyperflare: Option<crate::hyperflare::Status>,
 }
 
 /// Per-request decode count when `/slots` does not carry `n_decoded`.
@@ -499,6 +502,7 @@ pub fn parse_slots(body: &str) -> Option<LiveStats> {
         engine_label: None,
         engine_threads: None,
         phase_unknown: false,
+        hyperflare: None,
     })
 }
 

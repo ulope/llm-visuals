@@ -30,6 +30,56 @@ pub struct Verdict {
     pub detail: String,
 }
 
+/// A Hyperflare core declares the weight bytes one decode step reads
+/// (`flare_decode_weight_bytes`): the active stream, exact where a size
+/// table read as dense would count every expert of a MoE core. Without that
+/// declaration the streams are unknown rather than guessed. A prefill step
+/// reads the weights once per prefill chunk (`/v1/models`
+/// `prefill_chunk_size`).
+pub fn apply_declared(
+    layout: &mut WeightLayout,
+    m: &DetectedModel,
+    gpus: &[GpuStats],
+    status: &crate::hyperflare::Status,
+) {
+    if status.prefill_chunk > 0 {
+        layout.ubatch = status.prefill_chunk;
+    }
+    // Hyperflare runs a core on its GPUs or not at all: the tables it keeps
+    // in RAM or on disk are not in the core's weight payloads, so nothing
+    // here is CPU-side, whatever the driver lists (or fails to).
+    layout.cpu_bytes = 0;
+    layout.cpu_by_rule = 0;
+    layout.cpu_active_bytes = None;
+    let declared = status.decode_weight_bytes;
+    if declared == 0 {
+        layout.known = false;
+        return;
+    }
+    if !layout.known {
+        // No core on disk to size: the declaration alone, held across the
+        // model's cards (tensor parallel).
+        let mine: Vec<u32> = gpus
+            .iter()
+            .map(|g| g.index)
+            .filter(|i| m.gpu_indices.is_empty() || m.gpu_indices.contains(i))
+            .collect();
+        let n = mine.len().max(1) as u64;
+        *layout = WeightLayout {
+            known: true,
+            total_bytes: declared,
+            active_bytes: declared,
+            gpu_bytes: mine.into_iter().map(|i| (i, declared / n)).collect(),
+            parallel: true,
+            ubatch: layout.ubatch,
+            ..Default::default()
+        };
+        return;
+    }
+    layout.active_bytes = declared;
+    layout.total_bytes = layout.total_bytes.max(declared);
+}
+
 /// Build the weight layout from the detected model and current VRAM use.
 /// Weights on a GPU are estimated as the file's `--tensor-split` share,
 /// clamped to what the card actually holds; the remainder is CPU-side.
