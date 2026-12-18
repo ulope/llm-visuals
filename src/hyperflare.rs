@@ -176,11 +176,17 @@ pub fn is_server(cmdline: &str) -> bool {
     launch(cmdline).is_some()
 }
 
-/// The name the dashboard shows for a core reference: the core's directory
-/// for `…/NAME/model.safetensors`, the file stem for any other file, the
+/// The name the dashboard shows for a core reference until the server's own
+/// card names it: the model identity of a model-cache entry
+/// (`…/models/<key>/<entry>`, whose directory is only a build stamp such as
+/// `gb300-tp1-202612181721`), the core's directory for
+/// `…/NAME/model.safetensors`, the file stem for any other file, the
 /// repository or model name otherwise (without `@VERSION`).
 pub fn display_name(reference: &str) -> String {
     let r = reference.trim_end_matches(['/', '\\']);
+    if let Some(identity) = entry_identity(Path::new(r)) {
+        return identity;
+    }
     let r = match r.rsplit_once('@') {
         Some((model, version)) if !version.contains(['/', '\\']) => model,
         _ => r,
@@ -331,6 +337,41 @@ pub fn model_key(identity: &str) -> String {
         }
     }
     key
+}
+
+/// The model identity a cache key encodes: the inverse of [`model_key`]; a
+/// name that does not round-trip is no key.
+pub fn model_identity(key: &str) -> Option<String> {
+    let b = key.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'_' {
+            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    let identity = String::from_utf8(out).ok()?;
+    (!identity.is_empty() && model_key(&identity) == key).then_some(identity)
+}
+
+/// The model identity of a published cache entry, `…/models/<key>/<entry>`
+/// or its `model.safetensors`.
+pub fn entry_identity(path: &Path) -> Option<String> {
+    let entry = if path.file_name().is_some_and(|n| n == "model.safetensors") {
+        path.parent()?
+    } else {
+        path
+    };
+    let key_dir = entry.parent()?;
+    if key_dir.parent()?.file_name()? != "models" {
+        return None;
+    }
+    model_identity(key_dir.file_name()?.to_str()?)
 }
 
 /// The model cache root: `--core-cache`, else `[paths] core_cache`, else
@@ -578,6 +619,11 @@ pub struct Status {
     pub draft_depth: usize,
     /// Prompt tokens per prefill step, from `/v1/models`.
     pub prefill_chunk: usize,
+    /// Weights the server copied from host RAM to its GPUs, GB/s, as its own
+    /// counters say: the expert mover's bytes and the async transfers' host
+    /// to device bytes (cores that tier their experts in host memory).
+    /// `None` when it reports no such copies.
+    pub ram_stream_gb_s: Option<f32>,
 }
 
 /// One scrape.
@@ -589,6 +635,10 @@ pub struct Scrape {
     /// tier their experts through one: swaps, bytes copied, RCU waits,
     /// skipped (already resident), last expert, HBM hits, misses, enqueues.
     pub mover: Option<[u64; 8]>,
+    /// Bytes of weights copied from host RAM to the GPUs since start: the
+    /// expert mover's and the async transfers' (`host_to_dev`). `None` when
+    /// the core moves none.
+    pub host_to_device_bytes: Option<u64>,
 }
 
 const MOVER: &str = "sm103_expert_mover";
@@ -611,6 +661,7 @@ pub fn parse_metrics(body: &str) -> Option<Scrape> {
     let (mut free, mut retiring) = (0u64, 0u64);
     let mut mover = [0u64; 8];
     let mut mover_seen = 0usize;
+    let mut host_to_device: Option<u64> = None;
     for line in body.lines() {
         let Some(rest) = line.strip_prefix("flare_") else {
             continue;
@@ -671,6 +722,12 @@ pub fn parse_metrics(body: &str) -> Option<Scrape> {
             "kv_cache_usage_ratio" => c.kv_usage_perc = Some(v.clamp(0.0, 1.0)),
             "decode_weight_bytes" => st.decode_weight_bytes = n,
             "sleeping" => st.sleeping = v > 0.5,
+            // Copy Engine bytes from the pinned host pool into the device
+            // pool, per channel and rank (expert extents of tiered cores).
+            "async_transfer_bytes_host_to_dev_total" => {
+                let b: u64 = value.parse().unwrap_or(n);
+                host_to_device = Some(host_to_device.unwrap_or(0).saturating_add(b));
+            }
             "persistent_worker_counter" if label(labels, "worker") == Some(MOVER) => {
                 if let Some(i) = label(labels, "index").and_then(|i| i.parse::<usize>().ok()) {
                     if i < mover.len() {
@@ -690,7 +747,9 @@ pub fn parse_metrics(body: &str) -> Option<Scrape> {
     c.spec_positions = (0..st.draft_depth as u32).collect();
     if mover_seen >= mover.len() {
         s.mover = Some(mover);
+        host_to_device = Some(host_to_device.unwrap_or(0).saturating_add(mover[1]));
     }
+    s.host_to_device_bytes = host_to_device;
     Some(s)
 }
 
@@ -713,6 +772,40 @@ pub async fn poll_metrics(host: &str, port: u16, auth: &HttpAuth) -> Option<Scra
         .await
         .ok()?;
     parse_metrics(&body)
+}
+
+// ---------------------------------------------------------------------------
+// Host RAM to GPU
+// ---------------------------------------------------------------------------
+
+/// The rate of [`Scrape::host_to_device_bytes`] over windows of a second or
+/// more, so a 200 ms poll does not flicker with each copy burst.
+#[derive(Debug, Default)]
+pub struct StreamWindow {
+    last: Option<(Instant, u64)>,
+    gb_s: f32,
+}
+
+impl StreamWindow {
+    pub fn observe(&mut self, bytes: Option<u64>, now: Instant) -> Option<f32> {
+        let Some(bytes) = bytes else {
+            self.last = None;
+            return None;
+        };
+        let Some((t0, b0)) = self.last else {
+            self.last = Some((now, bytes));
+            return Some(self.gb_s);
+        };
+        let dt = now.duration_since(t0).as_secs_f64();
+        if dt >= 1.0 {
+            // A drop is a restart (or a wake from sleep): start over.
+            if bytes >= b0 {
+                self.gb_s = ((bytes - b0) as f64 / dt / 1e9) as f32;
+            }
+            self.last = Some((now, bytes));
+        }
+        Some(self.gb_s)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -831,6 +924,19 @@ mod tests {
             "Qwen3.8-Flash-Next-FLARE"
         );
         assert_eq!(display_name("qwen3.8@gb10-tp1-202612010000"), "qwen3.8");
+        // A cache entry is named by its build; the model is its key.
+        let entry = "/home/u/.cache/flare/cores/models/DeepSeek-V4.1-Flash-1214-SM103-CSF/gb300-tp1-202612181721";
+        assert_eq!(display_name(entry), "DeepSeek-V4.1-Flash-1214-SM103-CSF");
+        assert_eq!(
+            display_name(&format!("{entry}/model.safetensors")),
+            "DeepSeek-V4.1-Flash-1214-SM103-CSF"
+        );
+        assert_eq!(display_name("/c/models/org_2Fq_5F8/gb10-tp1-1/"), "org/q_8");
+        assert_eq!(model_identity("org_2Fq_5F8").as_deref(), Some("org/q_8"));
+        // Not keys: a bare `_`, a lower-case escape, a byte left unescaped.
+        assert_eq!(model_identity("a_2"), None);
+        assert_eq!(model_identity("a_2f"), None);
+        assert_eq!(model_identity("a b"), None);
     }
 
     #[test]
@@ -970,6 +1076,7 @@ mod tests {
         assert_eq!(st.decode_weight_bytes, 3_221_225_472);
         assert!(!st.sleeping);
         assert_eq!(s.mover, None);
+        assert_eq!(s.host_to_device_bytes, None);
         // The vLLM adapter reads it: an MTP panel, the prompt with its prefix.
         let (stats, spec) = crate::vllm::VllmAdapter::new().observe(c);
         assert_eq!(stats.spec_types, "mtp");
@@ -1001,6 +1108,8 @@ mod tests {
         assert!(s.status.sleeping);
         let m = s.mover.unwrap();
         assert_eq!(m[4], u64::MAX);
+        // The mover's copied bytes are host RAM read into HBM.
+        assert_eq!(s.host_to_device_bytes, Some(4096));
         let mut w = MoverWindow::default();
         let t0 = Instant::now();
         assert!(w.observe(&s, t0).is_none());
@@ -1012,5 +1121,30 @@ mod tests {
         assert_eq!(tiers.vram_hit, Some(0.9));
         assert_eq!(tiers.promo, Some(0.5));
         assert_eq!(tiers.hit_history, vec![0.9]);
+    }
+
+    #[test]
+    fn host_to_device_stream() {
+        let body = concat!(
+            "flare_generated_tokens_total 1\n",
+            "flare_async_transfer_bytes_host_to_dev_total{channel=\"tiered_moe\",rank=\"0\"} 3000000000\n",
+            "flare_async_transfer_bytes_host_to_dev_total{channel=\"tiered_moe\",rank=\"1\"} 1000000000\n",
+            "flare_async_transfer_bytes_disk_to_dev_total{channel=\"tiered_moe\",rank=\"0\"} 7\n",
+        );
+        let s = parse_metrics(body).unwrap();
+        assert_eq!(s.host_to_device_bytes, Some(4_000_000_000));
+        let mut w = StreamWindow::default();
+        let t0 = Instant::now();
+        assert_eq!(w.observe(s.host_to_device_bytes, t0), Some(0.0));
+        // Too soon to say: the last rate holds.
+        assert_eq!(
+            w.observe(Some(4_500_000_000), t0 + Duration::from_millis(300)),
+            Some(0.0)
+        );
+        assert_eq!(
+            w.observe(Some(9_000_000_000), t0 + Duration::from_secs(2)),
+            Some(2.5)
+        );
+        assert_eq!(w.observe(None, t0 + Duration::from_secs(3)), None);
     }
 }

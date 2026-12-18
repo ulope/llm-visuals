@@ -51,6 +51,8 @@ pub fn apply_declared(
     layout.cpu_bytes = 0;
     layout.cpu_by_rule = 0;
     layout.cpu_active_bytes = None;
+    // What it does read out of host RAM (tiered experts) it counts itself.
+    layout.measured_ram_gb_s = status.ram_stream_gb_s;
     let declared = status.decode_weight_bytes;
     if declared == 0 {
         layout.known = false;
@@ -72,6 +74,7 @@ pub fn apply_declared(
             gpu_bytes: mine.into_iter().map(|i| (i, declared / n)).collect(),
             parallel: true,
             ubatch: layout.ubatch,
+            measured_ram_gb_s: status.ram_stream_gb_s,
             ..Default::default()
         };
         return;
@@ -175,6 +178,7 @@ pub fn weight_layout(detected: Option<&DetectedModel>, gpus: &[GpuStats]) -> Wei
         // vLLM and SGLang shard by tensor parallelism; llama.cpp splits by
         // layer unless told to split rows.
         parallel: t.estimated || split_mode_row(&m.cmdline),
+        measured_ram_gb_s: None,
     }
 }
 

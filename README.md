@@ -910,12 +910,13 @@ while the key row shortens its own labels. Truecolor is auto-detected with a
 | temperature limits (alerts) | NVML `nvmlDeviceGetTemperatureThreshold`: the lower of `SLOWDOWN` and `GPU_MAX` for the die, `MEM_MAX` for the memory. Not available from `nvidia-smi --query-gpu`, AMD, Intel or Apple, where the alert falls back to its default |
 | cache hit | llama.cpp: `n_prompt_tokens_cache / n_prompt_tokens`. vLLM: the window's `prefix_cache_hits_total / prefix_cache_queries_total` delta — exact even when several requests share the poll window, since both counters move in the same scheduler step; a request row whose window held more than one request shows its own cached count as `—` instead of a blend. SGLang without `--enable-metrics` is unknown (shown as "—"). Strata: the finished request's `reused`, unknown ("—") while it runs. Splash: the change in `cache.reused_tokens` over the poll window in which the request started alone, else unknown ("—"). Hyperflare: as vLLM, from `flare_cache_reused_tokens_total` + `flare_host_cache_reused_tokens_total` (GPU checkpoints and host-store restores) over `flare_cache_lookup_tokens_total` |
 | expert tiers (Maya) | `tiers.now` from JSON `GET /metrics`: `vram_hit` (share of routed experts resident in VRAM), `ram_fetch`, `disk`, `promo`, `cpu` (experts per token), and `vram_used` / `vram_slots`, `ram_used` / `ram_slots`; the sparkline is `tiers.history`'s `vram_hit` |
+| RAM GB/s (Hyperflare) | measured, not estimated: the change per second of the `sm103_expert_mover` worker's bytes copied plus `flare_async_transfer_bytes_host_to_dev_total`, the weights the server copied from host RAM to its GPUs, over windows of at least a second |
 | expert tiers (Hyperflare) | the `sm103_expert_mover` persistent worker's counters (`flare_persistent_worker_counter`), over windows of at least a second: VRAM hit = Δhits / (Δhits + Δmisses), promoted = Δswaps completed / Δgenerated tokens. Only cores that tier their experts through that worker report it |
 | request log | one record per `id_task`; averages from accumulated deltas |
 | util, VRAM, power, °C, clocks, fan, PCIe link | NVIDIA in-process NVML (`nvidia-smi --query-gpu=…` fallback), Intel `xpu-smi --query-gpu=…`, or Linux amdgpu sysfs and hwmon, every poll. NVIDIA additionally reports the memory temperature — NVML field value 82 on the in-process path, `temperature.memory` on the CLI one — shown as `mem 71°` beside the die temperature on cards whose driver reports the sensor (HBM parts such as the CMP 170HX it was verified on); it reads blank elsewhere. The clocks-event reasons badge is NVML `nvmlDeviceGetCurrentClocksEventReasons` (`…ClocksThrottleReasons` on drivers that predate the rename) in process, and `clocks_event_reasons.active` (else `clocks_throttle_reasons.active`) on the CLI, a bitmask decoded per `nvml.h`. On Intel, fan speed is the `xe` driver's hwmon tachometer (RPM); utilization that samples ~0 while clocks are boosted is reconstructed from the clock ratio and marked `~`; PCIe link and an unsupported temperature read blank. Unified-memory parts (NVIDIA GB10 / DGX Spark) report no device memory, fan or memory-busy counter at all: NVML stays the backend for the fields that *do* answer, and the memory bar relabels itself (see `VRAM weights vs KV` and Troubleshooting). AMD APUs (BC-250 / Cyan Skillfish, Strix Halo) are unified too but *measured*: the driver reports a 512 MiB VRAM carve-out plus a GTT heap spanning the shared RAM pool, and the backend shows the sum of both heaps as the `UNIFIED` pool — the same figures nvtop prints for an integrated GPU |
 | system RAM | Linux `/proc/meminfo` (`MemTotal − MemAvailable` in use, `Cached` as page cache) and the server's `VmRSS`; elsewhere the OS memory totals, with no page cache split |
 | VRAM weights vs KV | llama.cpp: **estimate** from GGUF file size × `--tensor-split`, with the tensors override rules keep in RAM left out and the ones they pin to a card counted on it. SGLang: `memory.weight_gb` and `memory.kv_cache_gb` from `/v1/loads`. Maya: the server's own byte counts in `gpu_map[].parts` from `/metrics` (weights = `weights` + `pool` + `drafter` + `tp` + `vision`, KV = `kv`). Basalt: `hardware.gpus[].vram_parts` from `/metrics` (weights = `experts`, KV = `kv`). Hyperflare: **estimate** from the sizes of the core's `layer-NNN` and `misc` weight payloads (its n-gram tables and tiered expert extents stay in RAM or on disk and are left out); the rest of the card is KV and the core's other allocations, whose size the server does not report, and on a unified part the bar holds the weights alone. vLLM and other safetensors servers: **estimate** from the summed size of the served directory's weight shards. On a part with no device memory (GB10 / DGX Spark) the bar is labelled `UNIFIED`: used = the server's weight + KV + CUDA-graph GiB from `/v1/loads` summed over the models that report it, denominator = system RAM — the pool the accelerator shares. vLLM has no `/v1/loads`; a vLLM server is counted by its own declared numbers instead: the served directory's shard sizes for weights, plus the whole `--kv-cache-memory-bytes` pool it was launched with, which vLLM allocates at start-up (the value is read as vLLM reads it: `16g` is 16 × 10⁹ bytes, `16G` is 16 GiB). `kv_cache_usage_perc` from `/metrics` lights the share of that pool holding tokens. Without that flag but with `--gpu-memory-utilization` on the command line, the fill is that fraction of system RAM — the budget vLLM claims at start-up, weights included — never less than the shards; the segment past the weights is then the rest of that budget, so it holds activations and CUDA graphs as well as the KV pool. With neither flag the pool is not counted (vLLM's 0.9 default is not on the command line), and with no number from any model the row degrades to zeros rather than a stand-in. Shards one directory down (`tensors/`) are found when the served directory has none of its own. An amdgpu APU row is the exception: its pool is measured from the driver's VRAM + GTT heaps, which already count every GPU process, so no server declaration overwrites it |
-| layers, heads, experts, MTP layers, engram, quant | GGUF header, or HuggingFace `config.json` (`num_hidden_layers`, `num_attention_heads`, `num_experts` / `num_local_experts`, `num_experts_per_tok`) for safetensors dirs. Hyperflare: the `config.json` of the checkpoint the core was prepared from (`root` in `/v1/models`) when the Hugging Face cache holds it; otherwise the layer count alone, from the core's `layer-NNN` payloads |
+| layers, heads, experts, MTP layers, engram, quant | GGUF header, or HuggingFace `config.json` (`num_hidden_layers`, `num_attention_heads`, `num_experts` / `num_local_experts`, `num_experts_per_tok`) for safetensors dirs. Hyperflare: the `config.json` of the checkpoint the core was prepared from when the Hugging Face cache holds it, found by `root` or `id` in `/v1/models` or by a cached repo whose name starts the core's; otherwise the layer count alone, from the core's `layer-NNN` payloads, and the experts are shown as unknown |
 | vision encoder | llama.cpp: `modalities.vision` from `GET /props`, else `--mmproj` / `-hf` on the command line or `LLAMA_ARG_MMPROJ` in `/proc/<pid>/environ`. Placement: CPU for `--no-mmproj-offload` or a process with no GPU runtime in `/proc/<pid>/maps`; otherwise `--mmproj-device` or the first GPU device, mapped to a card by the CUDA driver's `cuDeviceGetPCIBusId` (run in a child process with the server's CUDA variables) matched against nvidia-smi's `pci.bus_id`, or by the one card the process occupies. vLLM / SGLang: `vision_config` in `config.json`, on the model's GPUs (none with `--language-model-only`). Hyperflare: `image` among the card's `flare.input_modalities` in `GET /v1/models`, on the model's GPUs |
 | Ollama tag, unload time, CPU/GPU split | `name`, `expires_at`, `size` and `size_vram` from the daemon's `GET /api/ps`; a runner's entry is the tag whose manifest names its blob. CPU-side bytes = `size − size_vram`, which Ollama measures from llama-server's buffer report (weights of CPU-side layers, their KV cache and host compute buffers). See [Ollama](#ollama) |
 | layer → GPU | `--tensor-split` proportions, except where llama.cpp's buffer-type overrides place a layer's tensors: `-ot` / `--override-tensor` patterns (searched in each tensor name, first match wins, as llama.cpp does), `--cpu-moe`, `--n-cpu-moe N`, `--n-cpu-ffn N` and their `LLAMA_ARG_*` variables in `/proc/<pid>/environ`, applied to the GGUF tensor table. A rule naming a CUDA device is mapped to a card the way the vision encoder's is. A rule the `regex` crate cannot read (look-around, back-references) is named in the status line and its tensors keep the split share. `--fit` (on by default) can also move tensors at load time; only the server's log says where, so that placement is not shown |
@@ -1464,6 +1465,12 @@ modality there puts the vision encoder on the model's GPUs. The header says
 requests wait for a model slot. As with vLLM, under concurrency the request
 rows are activity windows rather than individual traces.
 
+The model is named as clients call it: the `id` of its `/v1/models` card
+(`--served-model-name`, else the core's first alias). Until the server answers,
+a core started from the model cache is named by the identity its cache key
+encodes rather than by its entry directory, which is only a build stamp such as
+`gb300-tp1-202612181721`.
+
 The core says what the model looks like. A core named by path, or by
 `MODEL[@VERSION]` in the model cache (`--core-cache`, else `[paths]
 core_cache`, else `~/.cache/flare/cores`), is read where it lies; one named by
@@ -1472,16 +1479,32 @@ server reports as `root`. Its `weights/layer-NNN` payloads (the
 `weights.layer-NNN` tensors of a packed core) give the layer count, and their
 sizes plus `misc` the weight bytes on the GPUs, labelled an estimate; the
 n-gram tables and tiered expert extents stay in RAM or on disk and are left
-out. Heads, experts and MTP layers come from the `config.json` of the
-checkpoint the core was prepared from when the Hugging Face cache holds it;
-without it the header shows the layer count alone and the model is drawn as
-dense.
+out. The payloads are opaque, and nothing else in a core records its heads or
+its experts. Those come from the `config.json` of the checkpoint the core was
+prepared from, when the Hugging Face cache holds it: looked up by the card's
+`root` and `id`, including a cached repo whose name starts the core's
+(`DeepSeek-V4.1-Flash-1214-SM103-CSF` finds
+`deepseek-ai/DeepSeek-V4.1-Flash-1214`). That file alone is enough:
+
+```sh
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 config.json
+```
+
+Without it the header shows the layer count alone, and the expert panels say
+the layout is unknown rather than calling the model dense. The checkpoint's
+quantization is not shown: the core's may differ.
 
 The memory pipeline takes the weight bytes of a decode step from the core's
 own declaration (`flare_decode_weight_bytes`) rather than from file sizes, so a
 MoE core's stream counts only the experts it routes, and a prefill step reads
 the weights once per `prefill_chunk_size`. A core that declares none leaves the
-streams unknown. On cores that tier their experts through the
+VRAM stream unknown, and the pipeline's title says so. The RAM stage is
+measured where the server moves weights itself: on cores that keep experts in
+host memory, the bytes its expert mover and its async transfers copy from host
+RAM to the GPUs, per second. In the VRAM stage, the first bar (`bw`, the weight
+stream against the cards' peak bandwidth) needs those bytes per step; the
+per-card memory-controller bars stand on their own. On cores that tier their
+experts through the
 `sm103_expert_mover` persistent worker, the expert panel leads with an EXPERT
 TIERS row: the share of routed experts found in GPU memory and the experts
 swapped in per generated token. Hyperflare does not export which experts each

@@ -2666,7 +2666,10 @@ impl Renderer {
             (((n_l + 2 * h - 1) / (2 * h)).max(1), true)
         };
         let n_slots = (n_l + layers_per_slot - 1) / layers_per_slot;
-        let title = if !is_moe {
+        let unknown = !is_moe && d.detected.is_some_and(DetectedModel::experts_unknown);
+        let title = if unknown {
+            " ◆ EXPERTS  layout unknown ".to_string()
+        } else if !is_moe {
             " ◆ EXPERTS  dense model ".to_string()
         } else {
             let mut t = format!(" ◆ EXPERTS  {} of {} per token", f.n_experts_used, n_e);
@@ -2718,6 +2721,15 @@ impl Renderer {
             let row = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
             inner.height -= 1;
             frame.render_widget(self.engram_line(e, table_bytes, row.width as usize), row);
+        }
+        if unknown {
+            frame.render_widget(
+                Paragraph::new(EXPERTS_UNKNOWN.join("\n"))
+                    .wrap(ratatui::widgets::Wrap { trim: true })
+                    .style(Style::default().fg(pal::c(pal::TEXT_DIM))),
+                inner,
+            );
+            return;
         }
         if !is_moe || n_l == 0 || inner.width < 8 || inner.height < 1 {
             frame.render_widget(
@@ -3033,6 +3045,8 @@ impl Renderer {
             Some(vec![
                 "the attention bridge streams a dense model: no router to balance",
             ])
+        } else if n_e <= 1 && d.detected.is_some_and(DetectedModel::experts_unknown) {
+            Some(EXPERTS_UNKNOWN.to_vec())
         } else if n_e <= 1 {
             Some(vec![if f.n_layers == 0 {
                 "waiting on model metadata"
@@ -3062,7 +3076,10 @@ impl Renderer {
                 .into_iter()
                 .map(|l| Line::from(Span::styled(l, dim)))
                 .collect();
-            frame.render_widget(Paragraph::new(text), inner);
+            frame.render_widget(
+                Paragraph::new(text).wrap(ratatui::widgets::Wrap { trim: true }),
+                inner,
+            );
             return;
         }
         let b = bal.expect("checked above");
@@ -5065,21 +5082,29 @@ impl Renderer {
         if let Some(a) = host.mem_available_bytes {
             facts.push(fact("avail", gb(a), pal::TEXT));
         }
+        // Hyperflare counts the weights it copies out of host RAM itself
+        // (tiered experts): that stream is measured, not estimated.
+        let measured = layout.measured_ram_gb_s.is_some();
+        if measured {
+            facts.push(dim("copied to the GPUs".into()));
+        }
         stages.push(Stage {
             id: StageId::Ram,
             title: "RAM",
             accent: pal::VIOLET,
             value: fmt_compact(bw.ram.value),
             unit: "GB/s",
-            tag: "est",
+            tag: if measured { "" } else { "est" },
             channels: vec![Channel {
-                label: "cpu".into(),
+                label: if measured { "→gpu" } else { "cpu" }.into(),
                 meter: &bw.ram,
                 text: fmt_compact(bw.ram.value),
             }],
             facts,
-            missing: if layout.known {
+            missing: if layout.known || measured {
                 None
+            } else if d.live.hyperflare.is_some() {
+                Some("the core declares\nno bytes per step".into())
             } else {
                 Some("no tensor table".into())
             },
@@ -5358,6 +5383,8 @@ impl Renderer {
                     "all in VRAM ".into()
                 }
             )
+        } else if flare && layout.measured_ram_gb_s.is_some() {
+            " the core declares no bytes per step: VRAM stream unknown ".into()
         } else if flare {
             " the core declares no bytes per step: RAM / VRAM streams unknown ".into()
         } else {
@@ -5627,8 +5654,12 @@ impl Renderer {
         let title = " ◆ BOTTLENECK ";
         let layout = &d.perf.bw.layout;
         let flare = d.live.hyperflare.is_some();
-        let note_text = if flare && !layout.known {
+        let note_text = if flare && !layout.known && layout.measured_ram_gb_s.is_some() {
+            " RAM = weights the server copied to its GPUs · VRAM needs the core's bytes per step "
+        } else if flare && !layout.known {
             " RAM / VRAM streams need the bytes per step the core declares "
+        } else if flare && layout.measured_ram_gb_s.is_some() {
+            " RAM = weights the server copied to its GPUs · VRAM = bytes per step as the core declares × steps per s "
         } else if flare {
             " RAM / VRAM streams = bytes per step as the core declares × steps per s "
         } else if !layout.known {
@@ -6371,6 +6402,14 @@ fn vision_label(v: &Vision, gpus: &[GpuStats]) -> Option<(String, Option<String>
 fn counters_of(ps: Option<&ollama::Status>) -> bool {
     ps.map_or(true, |o| o.counters)
 }
+
+/// What the experts panels say about a Hyperflare core whose source
+/// checkpoint's `config.json` is not in the Hugging Face cache.
+const EXPERTS_UNKNOWN: [&str; 2] = [
+    "expert layout unknown: a Flare core does not record how many experts it routes.",
+    "The checkpoint it was prepared from says so in its config.json; with that file in \
+     the Hugging Face cache (hf download ORG/MODEL config.json) the map is drawn.",
+];
 
 /// Hyperflare's own state in the header: asleep (its GPU memory released
 /// until a request or `POST /v1/wake_up` brings it back), and requests

@@ -145,6 +145,13 @@ impl DetectedModel {
     pub fn n_experts_used(&self) -> usize {
         self.gguf.as_ref().map(|g| g.n_experts_used).unwrap_or(0)
     }
+
+    /// Whether the model's experts are unknown rather than absent: a
+    /// Hyperflare core known only by its layer payloads (no checkpoint
+    /// `config.json`, so no heads either) may well be a mixture of experts.
+    pub fn experts_unknown(&self) -> bool {
+        self.engine == "hyperflare" && self.gguf.as_ref().map_or(true, |g| g.n_heads == 0)
+    }
 }
 
 /// Populate model identity and tensor metadata after a model path is learned
@@ -612,7 +619,9 @@ pub fn apply_hyperflare_card(m: &mut DetectedModel, card: &crate::hyperflare::Ca
             Place::Gpus(m.gpu_indices.clone())
         },
     });
-    if m.name.is_empty() || m.name.starts_with("hyperflare-") {
+    // The name clients call the model by (`--served-model-name`, else the
+    // core's first alias): better than a file or cache-entry name.
+    if !card.id.is_empty() {
         m.name = card.id.clone();
     }
     let Some(root) = card.root.as_deref() else {
@@ -637,16 +646,71 @@ pub fn apply_hyperflare_card(m: &mut DetectedModel, card: &crate::hyperflare::Ca
     // A core knows its layers by payload name; the checkpoint it was
     // prepared from knows the rest, when it is in the Hugging Face cache.
     if m.gguf.as_ref().map_or(true, |g| g.n_heads == 0) {
-        if let Some(mut info) = cached_snapshot(root).and_then(|dir| hf_config_info(&dir)) {
+        if let Some(mut info) = checkpoint_config(&[root, &card.id]) {
             if info.n_layers == 0 {
                 info.n_layers = m.n_layers();
             }
+            // The checkpoint's quantization is not the core's: a core
+            // prepared from an FP8 checkpoint may serve MXFP4 weights.
+            info.quant = None;
             if m.ctx_max.is_none() && info.ctx_train > 0 {
                 m.ctx_max = Some(info.ctx_train);
             }
             m.gguf = Some(info);
         }
     }
+}
+
+/// The `config.json` of the checkpoint a Hyperflare core was prepared from,
+/// from the Hugging Face cache. A core does not record it (its payloads are
+/// opaque and its repository's own `config.json` is a stub without layers,
+/// which is no checkpoint's), and its name is the checkpoint's plus the
+/// packaging: `DeepSeek-V4.1-Flash-1214-SM103-CSF` is a core of
+/// `deepseek-ai/DeepSeek-V4.1-Flash-1214`. So besides the usual lookup (an id,
+/// or an alias that starts one cached repo's name), a cached repo whose whole
+/// name starts the server's name up to a separator counts: the longest such,
+/// when no other is as long.
+fn checkpoint_config(names: &[&str]) -> Option<GgufInfo> {
+    let real = |dir: PathBuf| hf_config_info(&dir).filter(|i| i.n_layers > 0);
+    hf_hub_roots().into_iter().find_map(|hub| {
+        hf_hub_snapshot(&hub, names)
+            .and_then(real)
+            .or_else(|| packaged_snapshot(&hub, names).and_then(real))
+    })
+}
+
+/// A cached repo whose name is the start of a server's name for its model,
+/// up to a separator (see [`checkpoint_config`]).
+fn packaged_snapshot(hub: &Path, names: &[&str]) -> Option<PathBuf> {
+    let needles: Vec<String> = names
+        .iter()
+        .map(|n| n.rsplit('/').next().unwrap_or(n).to_lowercase())
+        .collect();
+    let mut hits: Vec<(usize, PathBuf)> = Vec::new();
+    for e in std::fs::read_dir(hub).ok()?.flatten() {
+        let path = e.path();
+        let Some(repo) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("models--"))
+        else {
+            continue;
+        };
+        let name = repo.rsplit("--").next().unwrap_or(repo).to_lowercase();
+        let starts = needles
+            .iter()
+            .any(|n| alias_fit(&name, n).is_some_and(|(_, whole)| !whole));
+        if name.len() > 3 && starts {
+            hits.push((name.len(), path));
+        }
+    }
+    let best = hits.iter().map(|(len, _)| *len).max()?;
+    let mut fitting = hits.into_iter().filter(|(len, _)| *len == best);
+    let (_, repo) = fitting.next()?;
+    if fitting.next().is_some() {
+        return None;
+    }
+    hub_snapshot(&repo)
 }
 
 /// What only the running process can tell about a KoboldCpp launch: a
@@ -3402,6 +3466,33 @@ mod tests {
         assert_eq!(model.engine, "hyperflare");
         assert_eq!(model.name, "Qwen3-8B");
         assert_eq!(model.port, Some(8010));
+    }
+
+    #[test]
+    fn hyperflare_checkpoint_found_by_packaged_name() {
+        let hub = std::env::temp_dir().join(format!("llmv-hf-packaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&hub);
+        for repo in [
+            "models--deepseek-ai--DeepSeek-V4.1-Flash-1214",
+            "models--local-inference-lab--DeepSeek-V4.1-Flash-1214-lossless-CSF",
+            "models--deepseek-ai--DeepSeek-V4.1",
+        ] {
+            let snap = hub.join(repo).join("snapshots").join("abc");
+            std::fs::create_dir_all(&snap).unwrap();
+            std::fs::write(snap.join("config.json"), "{}").unwrap();
+        }
+        let found =
+            super::packaged_snapshot(&hub, &["DeepSeek-V4.1-Flash-1214-SM103-CSF"]).unwrap();
+        assert!(found.starts_with(hub.join("models--deepseek-ai--DeepSeek-V4.1-Flash-1214")));
+        // The whole name is the forward lookup's, and an unrelated name finds nothing.
+        assert!(super::packaged_snapshot(&hub, &["DeepSeek-V4.1-Flash-1214"]).is_some());
+        assert!(super::packaged_snapshot(&hub, &["Qwen3.8-Flash-Next"]).is_none());
+        // Two orgs' copies of one name: which is the checkpoint is not known.
+        let twin = hub.join("models--someone--DeepSeek-V4.1-Flash-1214/snapshots/abc");
+        std::fs::create_dir_all(&twin).unwrap();
+        std::fs::write(twin.join("config.json"), "{}").unwrap();
+        assert!(super::packaged_snapshot(&hub, &["DeepSeek-V4.1-Flash-1214-SM103-CSF"]).is_none());
+        let _ = std::fs::remove_dir_all(&hub);
     }
 
     #[test]

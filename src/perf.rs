@@ -604,6 +604,10 @@ pub struct WeightLayout {
     /// The cards read their shares at once (tensor parallel, llama.cpp
     /// `--split-mode row`) rather than one after another (a layer split).
     pub parallel: bool,
+    /// Weights read out of system RAM per second as the server measured
+    /// them (Hyperflare copying tiered experts to its GPUs): the RAM stream
+    /// itself, not bytes per step times a step rate.
+    pub measured_ram_gb_s: Option<f32>,
 }
 
 impl WeightLayout {
@@ -839,6 +843,7 @@ impl PerfTracker {
         } else {
             (0.0, 0.0)
         };
+        let ram = layout.measured_ram_gb_s.unwrap_or(ram);
         let peak = if layout.known {
             layout.vram_peak_gb_s(&self.bw.vram_peak)
         } else {

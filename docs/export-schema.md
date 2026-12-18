@@ -267,7 +267,7 @@ same for every model, the weight streams are the model's.
 | `proc_disk_mb_s` | MB/s | Reads the server process made from storage (`/proc/<pid>/io`). |
 | `majflt_per_s` | 1/s | Major page faults of the process: weights paged in from disk. |
 | `ram_gb_s` | GB/s (10^9 B) | Weights read out of system RAM by the CPU side, per second. `0` while idle where the stream is known. |
-| `ram_source` | | `"estimated"`: the tensor table says how many bytes are CPU-side, times the step rate. `"maya"`: derived from Maya's expert tiers (below). `null`: unknown, and then `ram_gb_s` is `null` too. |
+| `ram_source` | | `"engine"`: the server's own count of the weights it copied from host RAM to its GPUs (Hyperflare: its expert mover's bytes and its async transfers' host to device bytes). `"estimated"`: the tensor table says how many bytes are CPU-side, times the step rate. `"maya"`: derived from Maya's expert tiers (below). `null`: unknown, and then `ram_gb_s` is `null` too. |
 | `pcie` | | One entry per GPU with a PCIe counter (NVIDIA only; empty elsewhere): `gpu` (index), `rx_mb_s` (host to device), `tx_mb_s`, `cap_mb_s` (link capacity from its generation and width, `null` if unknown). |
 | `vram` | | One entry per GPU: `gpu`, `busy_pct` (memory-controller busy; `null` on a unified-memory part, which has no such counter), `peak_gb_s` (datasheet memory bandwidth, `null` if unknown). |
 | `vram_gb_s` | GB/s | Estimated weight stream out of VRAM across the cards (bytes per step x steps per second); `null` without a tensor table. |

@@ -803,6 +803,7 @@ async fn poll_server(
         // listens only once it has.
         let mut adapter = vllm::VllmAdapter::new();
         let mut mover = hyperflare::MoverWindow::default();
+        let mut stream = hyperflare::StreamWindow::default();
         let mut ctx_max = model.ctx_max.unwrap_or(0);
         let mut prefill_chunk = 0usize;
         let mut card_due = Instant::now();
@@ -828,6 +829,8 @@ async fn poll_server(
                 stats.tiers = mover.observe(&scrape, Instant::now());
                 let mut status = scrape.status;
                 status.prefill_chunk = prefill_chunk;
+                status.ram_stream_gb_s =
+                    stream.observe(scrape.host_to_device_bytes, Instant::now());
                 stats.hyperflare = Some(status);
                 let _ = live_tx.try_send((pid, stats));
                 if let Some(m) = spec {
