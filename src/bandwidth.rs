@@ -83,6 +83,26 @@ pub fn apply_declared(
     layout.total_bytes = layout.total_bytes.max(declared);
 }
 
+/// Whether a Hyperflare model's split of its cards into weights and KV is
+/// unknown: no core was found to size, or its weight payloads are more than
+/// its cards hold, so it keeps experts in host memory and copies them in
+/// (`sm103_expert_mover`, tiered pools). Not on a unified part, where the
+/// pool is system RAM either way.
+pub fn flare_split_unknown(m: &DetectedModel, gpus: &[GpuStats]) -> bool {
+    if m.engine != "hyperflare" || gpus.is_empty() || gpus.iter().all(|g| g.unified) {
+        return false;
+    }
+    let Some(t) = m.tensors.as_ref() else {
+        return true;
+    };
+    let cards: u64 = gpus
+        .iter()
+        .filter(|g| m.gpu_indices.is_empty() || m.gpu_indices.contains(&g.index))
+        .map(|g| g.mem_total_mb * 1024 * 1024)
+        .sum();
+    cards > 0 && t.total_bytes > cards
+}
+
 /// Build the weight layout from the detected model and current VRAM use.
 /// Weights on a GPU are estimated as the file's `--tensor-split` share,
 /// clamped to what the card actually holds; the remainder is CPU-side.
@@ -467,6 +487,42 @@ pub fn assess(p: &PerfTracker, gpus: &[GpuStats]) -> Verdict {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn flare_split_unknown_when_the_core_outgrows_its_cards() {
+        let gpus = [GpuStats {
+            index: 0,
+            mem_total_mb: 256_000,
+            ..Default::default()
+        }];
+        let mut m = DetectedModel {
+            engine: "hyperflare".into(),
+            gpu_indices: vec![0],
+            ..crate::demo::demo_models(4096, 1).remove(0)
+        };
+        // No core sized: nothing is known about what the card holds.
+        m.tensors = None;
+        assert!(flare_split_unknown(&m, &gpus));
+        // 290 GB of weight payloads on a 250 GB card: experts in host RAM.
+        m.tensors = Some(crate::gguf::TensorSummary {
+            total_bytes: 290_000_000_000,
+            ..Default::default()
+        });
+        assert!(flare_split_unknown(&m, &gpus));
+        // A resident core fits.
+        m.tensors.as_mut().unwrap().total_bytes = 70_000_000_000;
+        assert!(!flare_split_unknown(&m, &gpus));
+        // Only Hyperflare, and never on a unified part.
+        m.tensors = None;
+        let unified = [GpuStats {
+            unified: true,
+            ..gpus[0].clone()
+        }];
+        assert!(!flare_split_unknown(&m, &unified));
+        m.engine = "vllm".into();
+        assert!(!flare_split_unknown(&m, &gpus));
+    }
+
     use super::*;
     use crate::host::HostSample;
     use crate::observe::LiveStats;

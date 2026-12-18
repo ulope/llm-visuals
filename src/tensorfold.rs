@@ -202,6 +202,7 @@ impl Tracker {
             n_decode: s.generation_total,
             tokens_predicted: s.generation_total,
             busy_secs: s.decode_sum,
+            batch_steps: None,
         });
         StrataMetrics {
             model: health.and_then(|h| h.model.clone()),

@@ -402,6 +402,8 @@ impl SglangAdapter {
             engine_threads: None,
             phase_unknown: false,
             hyperflare: None,
+            engine_generated: None,
+            engine_prefilled: None,
         };
 
         // (generated_total, steps_total) so the caller can apply
@@ -427,6 +429,7 @@ pub fn spec_from_moments(generated: u64, steps: u64, num_draft_tokens: u32) -> O
         n_decode: generated,
         tokens_predicted: generated,
         busy_secs: 0.0,
+        batch_steps: None,
     })
 }
 

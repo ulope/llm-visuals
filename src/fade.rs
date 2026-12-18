@@ -42,6 +42,10 @@ pub struct FadeState {
     /// GPU hosts part of this model (share > 0). Unowned GPUs hold other
     /// servers' memory; their kv/weights legend must not claim it.
     pub model_owned: Vec<bool>,
+    /// What of the model's memory is weights and what KV is not known
+    /// (a Hyperflare core that keeps experts in host memory): its share of
+    /// the cards is drawn unattributed.
+    pub split_unknown: bool,
     pub prefill: f32,
     pub decode: f32,
     pub idle: f32,
@@ -72,6 +76,10 @@ pub struct FadeSample {
     /// GPU hosts part of this model (share > 0). Unowned GPUs hold other
     /// servers' memory; their kv/weights legend must not claim it.
     pub model_owned: Vec<bool>,
+    /// What of the model's memory is weights and what KV is not known
+    /// (a Hyperflare core that keeps experts in host memory): its share of
+    /// the cards is drawn unattributed.
+    pub split_unknown: bool,
     pub ctx_used: usize,
     pub ctx_max: usize,
     pub n_experts: usize,
@@ -105,6 +113,7 @@ impl FadeState {
             weight_frac: Vec::new(),
             kv_alloc_frac: Vec::new(),
             model_owned: Vec::new(),
+            split_unknown: false,
             prefill: 0.0,
             decode: 0.0,
             idle: 1.0,
@@ -314,6 +323,7 @@ impl FadeState {
             }
             self.model_owned[i] = *o;
         }
+        self.split_unknown = sample.split_unknown;
 
         let (pt, dtgt, it) = if !sample.processing {
             (0.0, 0.0, 1.0)
@@ -393,6 +403,7 @@ mod tests {
             weight_frac: vec![0.0],
             kv_alloc_frac: vec![0.0],
             model_owned: vec![true],
+            split_unknown: false,
             ctx_used: 0,
             ctx_max: 100,
             n_experts: 4,
@@ -474,6 +485,7 @@ mod tests {
             weight_frac: vec![0.4],
             kv_alloc_frac: vec![0.1],
             model_owned: vec![true],
+            split_unknown: false,
             ctx_used: 100,
             ctx_max: 1000,
             n_experts: 16,
@@ -506,6 +518,7 @@ mod tests {
             weight_frac: vec![0.4],
             kv_alloc_frac: vec![0.1],
             model_owned: vec![true],
+            split_unknown: false,
             ctx_used: 100,
             ctx_max: 1000,
             n_experts: 16,
@@ -560,6 +573,7 @@ mod tests {
             weight_frac: vec![0.4],
             kv_alloc_frac: vec![0.1],
             model_owned: vec![true],
+            split_unknown: false,
             ctx_used: 100,
             ctx_max: 1000,
             n_experts: 4,

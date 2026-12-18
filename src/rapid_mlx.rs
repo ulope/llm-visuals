@@ -570,6 +570,7 @@ impl Tracker {
             n_decode: current.completion_tokens_total,
             tokens_predicted: current.completion_tokens_total,
             busy_secs: 0.0,
+            batch_steps: None,
         })
     }
 }

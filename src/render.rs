@@ -1598,8 +1598,11 @@ impl Renderer {
                 .copied()
                 .unwrap_or(g.vram_percent() / 100.0);
             // Replayed, the card's total is logged but not who holds it: no
-            // weights / KV split, the used share drawn as unattributed.
-            let split = d.replay.is_none();
+            // weights / KV split, the used share drawn as unattributed. A
+            // Hyperflare core with experts in host memory says what it
+            // holds as little.
+            let unknown = d.replay.is_none() && d.fade.split_unknown;
+            let split = d.replay.is_none() && !unknown;
             let weights = d.fade.weight_frac.get(gi).copied().unwrap_or(0.0).min(used);
             let weights = if split { weights } else { 0.0 };
             let kv = d.fade.kv_alloc_frac.get(gi).copied().unwrap_or(0.0);
@@ -1626,7 +1629,11 @@ impl Renderer {
             } else {
                 2 + 2 * tenants.len()
             };
-            let legend_w = if split && w > 78 + tenant_w { 22 } else { 0 };
+            let legend_w = if (split || unknown) && w > 78 + tenant_w {
+                22
+            } else {
+                0
+            };
             let bar_w = w
                 .saturating_sub(label.len() + txt.len() + legend_w + tenant_w)
                 .clamp(4, 40);
@@ -1678,7 +1685,12 @@ impl Renderer {
                     Style::default().fg(pal::c(pal::TEXT_MUTED)),
                 ));
             }
-            if legend_w > 0 {
+            if legend_w > 0 && unknown {
+                spans.push(Span::styled(
+                    " weights / KV unknown",
+                    Style::default().fg(pal::c(pal::TEXT_DIM)),
+                ));
+            } else if legend_w > 0 {
                 // Describe what actually occupies the card: the focused
                 // model if it lives here, else the tenant that does, never
                 // another engine's memory passed off as this model's KV.
@@ -5346,12 +5358,16 @@ impl Renderer {
         // declares.
         let flare = d.live.hyperflare.is_some();
         let sized = d.detected.is_some_and(|m| m.tensors.is_some());
+        // A core larger than its cards keeps experts in host memory.
+        let tiered = flare && d.fade.split_unknown;
         let right_txt = if layout.known && flare && !sized {
             format!(
                 " {:.1} GB per step as the core declares · {}",
                 layout.active_bytes as f32 / 1e9,
                 if unified {
                     "all in the unified pool "
+                } else if tiered {
+                    "placement unknown "
                 } else {
                     "all in VRAM "
                 }
@@ -5377,6 +5393,8 @@ impl Renderer {
                 if flare { " declared" } else { "" },
                 if layout.cpu_bytes > layout.total_bytes / 50 {
                     format!("{} on CPU ", fmt_cpu_side(layout).replace('G', " GB"))
+                } else if tiered {
+                    "experts partly in host RAM ".into()
                 } else if unified {
                     "all in the unified pool ".into()
                 } else {
@@ -6800,6 +6818,7 @@ mod tests {
             weight_frac: vec![0.5],
             kv_alloc_frac: vec![0.1],
             model_owned: vec![true],
+            split_unknown: false,
             ctx_used: 100,
             ctx_max: 4096,
             n_experts: n_e,
@@ -7341,6 +7360,92 @@ mod tests {
             .iter()
             .map(|s| s.content.as_ref())
             .collect()
+    }
+
+    /// The whole screen with one 256 GB card 98% used, its weights / KV
+    /// split known or not.
+    fn vram_split_text(split_unknown: bool) -> String {
+        let gpus = [GpuStats {
+            name: "GB300".into(),
+            mem_total_mb: 256_000,
+            mem_used_mb: 251_000,
+            ..Default::default()
+        }];
+        let (perf, live) = (PerfTracker::new(), LiveStats::default());
+        let mut fade = FadeState::new();
+        fade.vram = vec![0.98];
+        fade.weight_frac = vec![0.6];
+        fade.kv_alloc_frac = vec![0.38];
+        fade.model_owned = vec![true];
+        fade.split_unknown = split_unknown;
+        let (attention, generated) = (TokenBuffer::new(8), GeneratedText::new());
+        let camera = Camera::new();
+        let dash = Dashboard {
+            models: &[],
+            focus: 0,
+            detected: None,
+            gpus: &gpus,
+            gpu_error: None,
+            fade: &fade,
+            perf: &perf,
+            live: &live,
+            attention: &attention,
+            generated: &generated,
+            num_layers: 0,
+            num_heads: 0,
+            view: ViewMode::All,
+            camera: &camera,
+            status: "",
+            theme_name: "defrag",
+            demo: false,
+            experts: None,
+            gpu_backend: None,
+            settings: None,
+            log: None,
+            ctx_speed: None,
+            alerts: &[],
+            alert_banner: None,
+            energy: &GpuEnergy::default(),
+            regress_off: None,
+            replay: None,
+            bench: None,
+            bench_running: false,
+            gpu_info: None,
+            gpu_hist: &GPU_HIST_NONE,
+            gpu_sel: 0,
+            gpu_scroll: 0,
+        };
+        let renderer = Renderer::new(pal::get_theme("defrag"), 0, 0, 1);
+        let (w, h) = (150, 46);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        terminal
+            .draw(|frame| renderer.render_view(frame, frame.area(), &dash))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn vram_split_unknown_is_not_drawn_as_weights() {
+        let known = vram_split_text(false);
+        assert!(
+            known.contains(" w 150.0G") && known.contains(" kv 95.0G"),
+            "{known}"
+        );
+        // A tiered core: the used share stands unattributed, and says why.
+        let unknown = vram_split_text(true);
+        assert!(unknown.contains("weights / KV unknown"), "{unknown}");
+        assert!(
+            !unknown.contains(" w 150.0G") && !unknown.contains(" kv 95"),
+            "{unknown}"
+        );
     }
 
     #[test]

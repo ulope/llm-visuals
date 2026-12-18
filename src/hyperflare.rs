@@ -639,6 +639,10 @@ pub struct Scrape {
     /// expert mover's and the async transfers' (`host_to_dev`). `None` when
     /// the core moves none.
     pub host_to_device_bytes: Option<u64>,
+    /// Completed speculative graphs, all batch sizes and widths: one pass
+    /// verifies the whole batch (the `VERIFY` steps of Hyperflare's own
+    /// dashboard). `None` before the first.
+    pub speculative_rounds: Option<u64>,
 }
 
 const MOVER: &str = "sm103_expert_mover";
@@ -719,6 +723,9 @@ pub fn parse_metrics(body: &str) -> Option<Scrape> {
             "accepted_draft_tokens_total" => c.spec_accepted = v,
             "draft_request_rounds_total" => c.spec_drafts = v,
             "speculative_draft_tokens" => st.draft_depth = n as usize,
+            "speculative_rounds_total" => {
+                s.speculative_rounds = Some(s.speculative_rounds.unwrap_or(0).saturating_add(n));
+            }
             "kv_cache_usage_ratio" => c.kv_usage_perc = Some(v.clamp(0.0, 1.0)),
             "decode_weight_bytes" => st.decode_weight_bytes = n,
             "sleeping" => st.sleeping = v > 0.5,

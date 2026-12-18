@@ -174,6 +174,14 @@ pub struct LiveStats {
     /// Hyperflare's own state: asleep, requests queued for a slot, the
     /// weight bytes a decode step reads. `None` for other engines.
     pub hyperflare: Option<crate::hyperflare::Status>,
+    /// The engine's cumulative generated and computed-prefill tokens, for a
+    /// server whose counters are engine-wide (Hyperflare). With several
+    /// requests in flight the request the adapter follows is re-anchored at
+    /// every completion, which would drop the tokens around each one from a
+    /// per-request rate; these give the live rates, peaks and session
+    /// totals instead. `None` where the per-request counters are the rates.
+    pub engine_generated: Option<u64>,
+    pub engine_prefilled: Option<u64>,
 }
 
 /// Per-request decode count when `/slots` does not carry `n_decoded`.
@@ -269,6 +277,11 @@ pub struct SpecMetrics {
     /// move only when a request ends (Strata): the delta then spans this
     /// long, not the poll interval. 0 = use the poll timing.
     pub busy_secs: f64,
+    /// Verification passes over the whole batch, where the server counts
+    /// them apart from per-request rounds (Hyperflare's speculative graph
+    /// rounds): the steps per second shown, and the rate the weights are
+    /// read at. `verify_steps` stays per request, for accepted per step.
+    pub batch_steps: Option<u64>,
 }
 
 pub async fn poll_metrics(host: &str, port: u16, auth: &HttpAuth) -> Option<SpecMetrics> {
@@ -503,6 +516,8 @@ pub fn parse_slots(body: &str) -> Option<LiveStats> {
         engine_threads: None,
         phase_unknown: false,
         hyperflare: None,
+        engine_generated: None,
+        engine_prefilled: None,
     })
 }
 

@@ -827,13 +827,18 @@ async fn poll_server(
                 stats.n_slots = scrape.status.slots as usize;
                 stats.slots_busy = scrape.status.active as usize;
                 stats.tiers = mover.observe(&scrape, Instant::now());
+                // The engine-wide counters give the rates: the request the
+                // adapter follows is re-anchored at every completion.
+                stats.engine_generated = Some(scrape.counters.generation_total.max(0.0) as u64);
+                stats.engine_prefilled = Some(scrape.counters.prompt_total.max(0.0) as u64);
                 let mut status = scrape.status;
                 status.prefill_chunk = prefill_chunk;
                 status.ram_stream_gb_s =
                     stream.observe(scrape.host_to_device_bytes, Instant::now());
                 stats.hyperflare = Some(status);
                 let _ = live_tx.try_send((pid, stats));
-                if let Some(m) = spec {
+                if let Some(mut m) = spec {
+                    m.batch_steps = scrape.speculative_rounds;
                     let _ = spec_tx.try_send((pid, m));
                 }
             } else {
@@ -2851,6 +2856,14 @@ fn fade_sample_from_live(
             kv_alloc_frac[i] = (used_f - weight_frac[i]).max(0.0);
         }
     }
+    // A Hyperflare core that does not fit its cards keeps experts in host
+    // memory: which part of what it holds is weights is not known, and any
+    // split drawn would be made up.
+    let split_unknown = detected.is_some_and(|d| bandwidth::flare_split_unknown(d, gpu));
+    if split_unknown {
+        weight_frac.iter_mut().for_each(|w| *w = 0.0);
+        kv_alloc_frac.iter_mut().for_each(|k| *k = 0.0);
+    }
     FadeSample {
         layer_target,
         layer_gpu,
@@ -2865,6 +2878,7 @@ fn fade_sample_from_live(
         weight_frac,
         kv_alloc_frac,
         model_owned,
+        split_unknown,
         ctx_used: used,
         ctx_max,
         n_experts: n_exp_total,

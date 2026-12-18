@@ -520,6 +520,7 @@ impl Tracker {
             n_decode: st.lane_cycles,
             tokens_predicted: st.decode_tokens,
             busy_secs: 0.0,
+            batch_steps: None,
         });
         self.prev = Some(st.clone());
         (s, spec)

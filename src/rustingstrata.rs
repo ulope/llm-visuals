@@ -257,6 +257,7 @@ pub fn metrics(s: &Stats, ctx_fallback: usize) -> StrataMetrics {
                 n_decode: s.completion_tokens,
                 tokens_predicted: s.completion_tokens,
                 busy_secs: 0.0,
+                batch_steps: None,
             }),
         ..Default::default()
     }
