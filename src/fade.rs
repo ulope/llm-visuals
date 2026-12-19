@@ -21,6 +21,14 @@ pub struct FadeState {
     pub layer_hist: Vec<VecDeque<f32>>,
     /// Per-expert heat: 1.0 the moment it is routed, cooling over ~0.6 s.
     pub expert: Vec<Vec<f32>>,
+    /// Per-expert heat of the experts a mover copied into GPU memory
+    /// (Hyperflare's `sm103_expert_mover`), drawn in a colour of its own:
+    /// 1.0 at the sampled swap, cooling over ~1.5 s (a poll samples one
+    /// swap, so each lingers long enough to be seen).
+    pub swap: Vec<Vec<f32>>,
+    /// Whether any swap has been seen: the map's legend names the colour.
+    pub swaps_seen: bool,
+    last_swap_seq: u64,
     /// Per-expert share of the busiest expert's hits, 0..1: the heights of
     /// the landscape. Eased toward the server's counts so a tower grows
     /// rather than jumps. All zero until real routing arrives.
@@ -42,6 +50,10 @@ pub struct FadeState {
     /// GPU hosts part of this model (share > 0). Unowned GPUs hold other
     /// servers' memory; their kv/weights legend must not claim it.
     pub model_owned: Vec<bool>,
+    /// What of the model's memory is weights and what KV is not known
+    /// (a Hyperflare core that keeps experts in host memory): its share of
+    /// the cards is drawn unattributed.
+    pub split_unknown: bool,
     pub prefill: f32,
     pub decode: f32,
     pub idle: f32,
@@ -72,6 +84,12 @@ pub struct FadeSample {
     /// GPU hosts part of this model (share > 0). Unowned GPUs hold other
     /// servers' memory; their kv/weights legend must not claim it.
     pub model_owned: Vec<bool>,
+    /// What of the model's memory is weights and what KV is not known
+    /// (a Hyperflare core that keeps experts in host memory): its share of
+    /// the cards is drawn unattributed.
+    pub split_unknown: bool,
+    /// The mover's latest sampled swap: (model layer, expert, swap count).
+    pub expert_swap: Option<(usize, usize, u64)>,
     pub ctx_used: usize,
     pub ctx_max: usize,
     pub n_experts: usize,
@@ -105,6 +123,10 @@ impl FadeState {
             weight_frac: Vec::new(),
             kv_alloc_frac: Vec::new(),
             model_owned: Vec::new(),
+            split_unknown: false,
+            swap: Vec::new(),
+            swaps_seen: false,
+            last_swap_seq: 0,
             prefill: 0.0,
             decode: 0.0,
             idle: 1.0,
@@ -119,13 +141,15 @@ impl FadeState {
         if n_layers != self.n_layers || n_experts != self.n_experts {
             self.n_layers = n_layers;
             self.n_experts = n_experts.max(1);
-            self.n_experts_used = n_used.max(1).min(self.n_experts);
+            // 0: the experts per token are not known.
+            self.n_experts_used = n_used.min(self.n_experts);
             self.layer.resize(n_layers, 0.0);
             self.layer_gpu.resize(n_layers, 0);
             self.layer_hist = (0..n_layers)
                 .map(|_| VecDeque::from(vec![0.0; HISTORY]))
                 .collect();
             self.expert = vec![vec![0.0; self.n_experts]; n_layers];
+            self.swap = self.expert.clone();
             self.expert_usage = self.expert.clone();
             self.usage_target = self.expert.clone();
         }
@@ -178,7 +202,7 @@ impl FadeState {
 
         let n_layers = sample.layer_target.len();
         let n_experts = sample.n_experts.max(1);
-        let n_used = sample.n_experts_used.max(1).min(n_experts);
+        let n_used = sample.n_experts_used.min(n_experts);
         let n_gpus = sample.gpu_util.len().max(1);
         self.resize(n_layers, n_experts, n_used, n_gpus);
         self.n_experts_used = n_used;
@@ -225,6 +249,22 @@ impl FadeState {
                 *h *= cool;
             }
         }
+        // A mover swap is a sample, one per poll at most: it cools slower.
+        let cool_swap = (-dt / 1.5f32).exp();
+        for row in self.swap.iter_mut() {
+            for h in row.iter_mut() {
+                *h *= cool_swap;
+            }
+        }
+        if let Some((l, e, seq)) = sample.expert_swap {
+            if seq != self.last_swap_seq {
+                self.last_swap_seq = seq;
+                if let Some(h) = self.swap.get_mut(l).and_then(|r| r.get_mut(e)) {
+                    *h = 1.0;
+                    self.swaps_seen = true;
+                }
+            }
+        }
         if let Some(routing) = &sample.routing {
             self.real_routing = true;
             for (il, toks) in routing {
@@ -246,8 +286,14 @@ impl FadeState {
                     }
                 }
             }
-        } else if !self.real_routing && sample.processing && sample.token_step != self.last_step {
-            let k = self.n_experts_used.max(1);
+        } else if !self.real_routing
+            && sample.processing
+            && sample.token_step != self.last_step
+            // How many experts a token takes is part of the stand-in's
+            // timing: without it there is nothing to stand in for.
+            && self.n_experts_used > 0
+        {
+            let k = self.n_experts_used;
             for i in 0..n_layers {
                 for e in routed_indices(i, sample.token_step, self.n_experts, k) {
                     if let Some(h) = self.expert[i].get_mut(e) {
@@ -314,6 +360,7 @@ impl FadeState {
             }
             self.model_owned[i] = *o;
         }
+        self.split_unknown = sample.split_unknown;
 
         let (pt, dtgt, it) = if !sample.processing {
             (0.0, 0.0, 1.0)
@@ -393,6 +440,8 @@ mod tests {
             weight_frac: vec![0.0],
             kv_alloc_frac: vec![0.0],
             model_owned: vec![true],
+            split_unknown: false,
+            expert_swap: None,
             ctx_used: 0,
             ctx_max: 100,
             n_experts: 4,
@@ -474,6 +523,8 @@ mod tests {
             weight_frac: vec![0.4],
             kv_alloc_frac: vec![0.1],
             model_owned: vec![true],
+            split_unknown: false,
+            expert_swap: None,
             ctx_used: 100,
             ctx_max: 1000,
             n_experts: 16,
@@ -487,6 +538,47 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(30));
         f.tick(&sample);
         assert!(f.expert[0][hot[0]] < 0.99 && f.expert[0][hot[0]] > 0.5);
+    }
+
+    #[test]
+    fn mover_swaps_light_their_own_channel_once() {
+        let mut f = FadeState::new();
+        let mut sample = FadeSample {
+            layer_target: vec![1.0; 4],
+            layer_gpu: vec![0; 4],
+            layer_cpu: Vec::new(),
+            kv_filled: vec![true; 4],
+            processing: true,
+            decoded: 1,
+            token_step: 7,
+            routing: None,
+            gpu_util: vec![90.0],
+            gpu_vram: vec![50.0],
+            weight_frac: vec![0.4],
+            kv_alloc_frac: vec![0.1],
+            model_owned: vec![true],
+            split_unknown: false,
+            expert_swap: Some((2, 213, 25)),
+            ctx_used: 100,
+            ctx_max: 1000,
+            n_experts: 384,
+            // Experts per token unknown: no stand-in picks at all.
+            n_experts_used: 0,
+            n_heads: 8,
+        };
+        f.tick(&sample);
+        assert!(f.swaps_seen);
+        assert!(f.swap[2][213] > 0.99);
+        assert!(f.expert.iter().flatten().all(|&h| h == 0.0), "no stand-in");
+        // The same sample on the next frame does not relight it.
+        f.swap[2][213] = 0.5;
+        sample.token_step = 8;
+        f.tick(&sample);
+        assert!(f.swap[2][213] < 0.5);
+        // A layer or expert beyond the map is ignored.
+        sample.expert_swap = Some((9, 999, 26));
+        f.tick(&sample);
+        assert!(f.swap.iter().flatten().all(|&h| h < 0.5));
     }
 
     #[test]
@@ -506,6 +598,8 @@ mod tests {
             weight_frac: vec![0.4],
             kv_alloc_frac: vec![0.1],
             model_owned: vec![true],
+            split_unknown: false,
+            expert_swap: None,
             ctx_used: 100,
             ctx_max: 1000,
             n_experts: 16,
@@ -560,6 +654,8 @@ mod tests {
             weight_frac: vec![0.4],
             kv_alloc_frac: vec![0.1],
             model_owned: vec![true],
+            split_unknown: false,
+            expert_swap: None,
             ctx_used: 100,
             ctx_max: 1000,
             n_experts: 4,

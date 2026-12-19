@@ -752,6 +752,10 @@ impl VllmAdapter {
             engine_label: None,
             engine_threads: None,
             phase_unknown: false,
+            hyperflare: None,
+            engine_generated: None,
+            engine_prefilled: None,
+            expert_swap: None,
         };
 
         let spec = spec_active.then(|| SpecMetrics {
@@ -761,6 +765,7 @@ impl VllmAdapter {
             n_decode: c.generation_total as u64,
             tokens_predicted: c.generation_total as u64,
             busy_secs: 0.0,
+            batch_steps: None,
         });
 
         (s, spec)

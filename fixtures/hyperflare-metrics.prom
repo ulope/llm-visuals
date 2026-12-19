@@ -1,0 +1,215 @@
+# TYPE flare_checkpoint_captures_total counter
+flare_checkpoint_captures_total{role="anchor"} 12
+flare_checkpoint_captures_total{role="message"} 31
+flare_checkpoint_captures_total{role="endpoint"} 39
+# TYPE flare_checkpoint_skips_total counter
+flare_checkpoint_skips_total{reason="unknown_cost"} 0
+flare_checkpoint_skips_total{reason="work_budget"} 3
+flare_checkpoint_skips_total{reason="storage"} 0
+# HELP flare_scheduler_executions_total Completed physical executions by scheduler selection reason; each generation round counts once.
+# TYPE flare_scheduler_executions_total counter
+flare_scheduler_executions_total{reason="ordinary"} 6311
+flare_scheduler_executions_total{reason="discovery"} 4
+flare_scheduler_executions_total{reason="timing_refresh"} 0
+flare_scheduler_executions_total{reason="acceptance_learning"} 0
+# HELP flare_replay_gpu_nanoseconds_total Sum of maximum rank-local CUDA durations of completed graphs, including readiness waits.
+# TYPE flare_replay_gpu_nanoseconds_total counter
+flare_replay_gpu_nanoseconds_total 402117835904
+# HELP flare_http_requests_total HTTP generation or token-count requests by API, before request validation.
+# TYPE flare_http_requests_total counter
+flare_http_requests_total{api="chat"} 36
+flare_http_requests_total{api="completions"} 4
+flare_http_requests_total{api="messages"} 0
+flare_http_requests_total{api="responses"} 0
+flare_http_requests_total{api="count_tokens"} 0
+flare_http_requests_total{api="images_generations"} 0
+flare_http_requests_total{api="images_edits"} 0
+flare_http_requests_total{api="tokenize"} 0
+flare_http_requests_total{api="videos"} 0
+# HELP flare_sampling_graph_launches_total Successful native submissions by captured sampler mode; includes consumption-only prefill.
+# TYPE flare_sampling_graph_launches_total counter
+flare_sampling_graph_launches_total{kind="prefill",mode="general"} 58
+flare_sampling_graph_launches_total{kind="decode",mode="general"} 0
+flare_sampling_graph_launches_total{kind="resume",mode="general"} 0
+flare_sampling_graph_launches_total{kind="speculative",mode="general"} 6042
+flare_sampling_graph_launches_total{kind="mixed",mode="general"} 0
+# HELP flare_speculative_rounds_total Completed speculative generation programs, including terminal no-op rounds.
+# TYPE flare_speculative_rounds_total counter
+flare_speculative_rounds_total{batch="1",width="6"} 5980
+flare_speculative_rounds_total{batch="2",width="6"} 31
+# HELP flare_speculative_accepted_drafts_total Accepted draft tokens after EOS and output-budget clipping.
+# TYPE flare_speculative_accepted_drafts_total counter
+flare_speculative_accepted_drafts_total{batch="1",width="6"} 12701
+flare_speculative_accepted_drafts_total{batch="2",width="6"} 139
+# HELP flare_speculative_draft_tokens Maximum draft tokens per request in the selected speculative graphs, or zero when disabled.
+# TYPE flare_speculative_draft_tokens gauge
+flare_speculative_draft_tokens 5
+# HELP flare_speculative_drafts_total Draft outcomes by one-based depth and proposal source; accepted counts are clipped at EOS/output budget.
+# TYPE flare_speculative_drafts_total counter
+flare_speculative_drafts_total{depth="1",source="mtp",outcome="offered"} 6042
+flare_speculative_drafts_total{depth="1",source="mtp",outcome="accepted"} 4891
+flare_speculative_drafts_total{depth="2",source="mtp",outcome="offered"} 6042
+flare_speculative_drafts_total{depth="2",source="mtp",outcome="accepted"} 3604
+# HELP flare_requests_finished_total Terminal text generations by finish reason.
+# TYPE flare_requests_finished_total counter
+flare_requests_finished_total{finish_reason="stop"} 33
+flare_requests_finished_total{finish_reason="length"} 4
+flare_requests_finished_total{finish_reason="stop_sequence"} 0
+flare_requests_finished_total{finish_reason="protocol_stop"} 0
+flare_requests_finished_total{finish_reason="tool_calls"} 0
+flare_requests_finished_total{finish_reason="abort"} 2
+flare_requests_finished_total{finish_reason="error"} 1
+# HELP flare_prefill_tokens_total Prompt tokens consumed by successful completed prefill work, excluding padding and prefix reuse.
+# TYPE flare_prefill_tokens_total counter
+flare_prefill_tokens_total 41872
+# HELP flare_generated_tokens_total Committed generated tokens, including host-forced tokens, EOS and tokens subsequently withheld by text stops.
+# TYPE flare_generated_tokens_total counter
+flare_generated_tokens_total 18311
+# HELP flare_accepted_draft_tokens_total Accepted draft tokens from progressing live request rounds, excluding the bonus token.
+# TYPE flare_accepted_draft_tokens_total counter
+flare_accepted_draft_tokens_total 12840
+# HELP flare_draft_request_rounds_total Progressing live request rounds offering at least one draft; denominator for mean acceptance length.
+# TYPE flare_draft_request_rounds_total counter
+flare_draft_request_rounds_total 6042
+# HELP flare_verification_draft_tokens_total Draft positions allocated for progressing live request rounds, including rejected drafts and excluding padding.
+# TYPE flare_verification_draft_tokens_total counter
+flare_verification_draft_tokens_total 30210
+# HELP flare_verification_request_rounds_total Progressing live decode or verification request rounds, including zero-draft rounds; denominator for mean planned verification depth.
+# TYPE flare_verification_request_rounds_total counter
+flare_verification_request_rounds_total 6100
+# HELP flare_requests_admitted_total Requests admitted into a physical model slot.
+# TYPE flare_requests_admitted_total counter
+flare_requests_admitted_total 40
+# HELP flare_requests_completed_total Served HTTP and Decisions requests whose generation and output validation completed successfully (including explicit token stops), plus direct in-process ModelRuntime::generate* requests whose model generation completed successfully.
+# TYPE flare_requests_completed_total counter
+flare_requests_completed_total 37
+# HELP flare_reasoning_budget_cuts_total Requests whose reasoning was closed by their hard token budget.
+# TYPE flare_reasoning_budget_cuts_total counter
+flare_reasoning_budget_cuts_total 0
+# HELP flare_requests_cancelled_total Queued, active, or unread served HTTP and Decisions requests cancelled or disconnected before output validation completes (or before model generation completes for direct in-process ModelRuntime::generate* callers).
+# TYPE flare_requests_cancelled_total counter
+flare_requests_cancelled_total 2
+# HELP flare_requests_failed_total Model requests failed by admission, execution, grammar, or output processing.
+# TYPE flare_requests_failed_total counter
+flare_requests_failed_total 1
+# HELP flare_cache_lookups_total Prefix lookups during model admission, including admissions rejected for resource pressure.
+# TYPE flare_cache_lookups_total counter
+flare_cache_lookups_total 40
+# HELP flare_cache_hits_total Prefix lookups returning a GPU-ready checkpoint.
+# TYPE flare_cache_hits_total counter
+flare_cache_hits_total 29
+# HELP flare_cache_lookup_tokens_total Prompt tokens of admitted requests offered to GPU prefix lookups; flare_cache_reused_tokens_total counts the tokens found.
+# TYPE flare_cache_lookup_tokens_total counter
+flare_cache_lookup_tokens_total 131072
+# HELP flare_cache_reused_tokens_total Tokens covered by checkpoints returned from prefix lookups.
+# TYPE flare_cache_reused_tokens_total counter
+flare_cache_reused_tokens_total 96256
+# HELP flare_preemptions_total KV page preemptions initiated, including repeat preemptions of a request.
+# TYPE flare_preemptions_total counter
+flare_preemptions_total 0
+# HELP flare_host_cache_hits_total Requests attached to a successfully restored host prefix.
+# TYPE flare_host_cache_hits_total counter
+flare_host_cache_hits_total 1
+# HELP flare_host_cache_reused_tokens_total Successfully restored tokens beyond each request's admission GPU prefix.
+# TYPE flare_host_cache_reused_tokens_total counter
+flare_host_cache_reused_tokens_total 4096
+# HELP flare_cache_misses_total Prefix lookups without a GPU-ready checkpoint.
+# TYPE flare_cache_misses_total counter
+flare_cache_misses_total 11
+# HELP flare_graph_launches_total Successful native CUDA graph submissions.
+# TYPE flare_graph_launches_total counter
+flare_graph_launches_total{kind="init"} 1
+flare_graph_launches_total{kind="restore"} 1
+flare_graph_launches_total{kind="resume"} 0
+flare_graph_launches_total{kind="prefill"} 58
+flare_graph_launches_total{kind="decode"} 0
+flare_graph_launches_total{kind="vision"} 0
+flare_graph_launches_total{kind="snapshot"} 39
+flare_graph_launches_total{kind="speculative"} 6011
+flare_graph_launches_total{kind="mixed"} 0
+flare_graph_launches_total{kind="diffusion_encode"} 0
+flare_graph_launches_total{kind="diffusion_denoise"} 0
+flare_graph_launches_total{kind="diffusion_decode"} 0
+flare_graph_launches_total{kind="audio_encode"} 0
+# HELP flare_time_to_first_token_seconds Arrival to first committed generated token, for completed requests.
+# TYPE flare_time_to_first_token_seconds histogram
+flare_time_to_first_token_seconds_bucket{le="0.1"} 9
+flare_time_to_first_token_seconds_bucket{le="0.25"} 20
+flare_time_to_first_token_seconds_bucket{le="0.5"} 29
+flare_time_to_first_token_seconds_bucket{le="1"} 33
+flare_time_to_first_token_seconds_bucket{le="2.5"} 36
+flare_time_to_first_token_seconds_bucket{le="+Inf"} 37
+flare_time_to_first_token_seconds_sum 21.5
+flare_time_to_first_token_seconds_count 37
+# HELP flare_inter_token_latency_seconds Interval between consecutive committing steps of one request.
+# TYPE flare_inter_token_latency_seconds histogram
+flare_inter_token_latency_seconds_bucket{le="0.01"} 1203
+flare_inter_token_latency_seconds_bucket{le="0.025"} 3988
+flare_inter_token_latency_seconds_bucket{le="0.05"} 5913
+flare_inter_token_latency_seconds_bucket{le="0.1"} 5990
+flare_inter_token_latency_seconds_bucket{le="+Inf"} 5995
+flare_inter_token_latency_seconds_sum 412.75
+flare_inter_token_latency_seconds_count 5995
+# HELP flare_active_requests Physical model slots with a live request.
+# TYPE flare_active_requests gauge
+flare_active_requests 1
+# HELP flare_free_request_slots Physical model slots ready for a request.
+# TYPE flare_free_request_slots gauge
+flare_free_request_slots 15
+# HELP flare_retiring_request_slots Physical model slots waiting for their GPU work to retire.
+# TYPE flare_retiring_request_slots gauge
+flare_retiring_request_slots 0
+# HELP flare_free_kv_pages KV pages reusable after completed GPU fences.
+# TYPE flare_free_kv_pages gauge
+flare_free_kv_pages 3712
+# HELP flare_pending_requests Requests waiting inside the model scheduler for their first admission.
+# TYPE flare_pending_requests gauge
+flare_pending_requests 2
+# HELP flare_swapped_requests Requests waiting for readmission after KV page preemption.
+# TYPE flare_swapped_requests gauge
+flare_swapped_requests 0
+# HELP flare_parked_requests Requests waiting for readmission after preemption or a transition.
+# TYPE flare_parked_requests gauge
+flare_parked_requests 0
+# HELP flare_total_kv_pages Total pages in the per-rank KV pool before checkpoint retention.
+# TYPE flare_total_kv_pages gauge
+flare_total_kv_pages 4096
+# HELP flare_device_kv_pages Cluster-wide minimum device-VRAM KV page boundary in the per-rank KV pool (pages in [0..device_pages) with all planes in VRAM on every rank).
+# TYPE flare_device_kv_pages gauge
+flare_device_kv_pages 4096
+# HELP flare_kv_page_tokens Logical history tokens per KV page, including compressed storage.
+# TYPE flare_kv_page_tokens gauge
+flare_kv_page_tokens 64
+# HELP flare_decode_weight_bytes Bytes of weights one decode step reads for one request, as the core declares; zero when undeclared.
+# TYPE flare_decode_weight_bytes gauge
+flare_decode_weight_bytes 3221225472
+# HELP flare_request_kv_pages Distinct KV pages currently held by active requests.
+# TYPE flare_request_kv_pages gauge
+flare_request_kv_pages 240
+# HELP flare_request_kv_tokens Logical token capacity of the KV pages held by active requests.
+# TYPE flare_request_kv_tokens gauge
+flare_request_kv_tokens 15360
+# HELP flare_reserved_kv_pages KV pages reserved for active requests' upcoming prefill, decode, and draft writes.
+# TYPE flare_reserved_kv_pages gauge
+flare_reserved_kv_pages 16
+# HELP flare_kv_cache_usage_ratio Active KV pages (held and reserved) over the configured KV pool.
+# TYPE flare_kv_cache_usage_ratio gauge
+flare_kv_cache_usage_ratio 0.0625
+# HELP flare_first_response_samples Retained eligible server-side first-response samples in the rolling window.
+# TYPE flare_first_response_samples gauge
+flare_first_response_samples 3
+# HELP flare_http_inflight_requests Reserved HTTP admission slots; a batch holds one slot per generation.
+# TYPE flare_http_inflight_requests gauge
+flare_http_inflight_requests 3
+# HELP flare_uptime_seconds Seconds since the HTTP listener started.
+# TYPE flare_uptime_seconds gauge
+flare_uptime_seconds 5321
+# HELP flare_sleeping Whether GPU VMM physical backing is currently released for sleep (1=sleeping, 0=awake).
+# TYPE flare_sleeping gauge
+flare_sleeping 0
+# HELP process_cpu_seconds_total Total user and system CPU time spent in seconds.
+# TYPE process_cpu_seconds_total counter
+process_cpu_seconds_total 811.42
+# HELP process_resident_memory_bytes Resident memory size in bytes.
+# TYPE process_resident_memory_bytes gauge
+process_resident_memory_bytes 29318328320

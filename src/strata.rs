@@ -322,6 +322,7 @@ pub fn parse_metrics(body: &str) -> Option<StrataMetrics> {
                 n_decode: output,
                 tokens_predicted: output,
                 busy_secs: totals.and_then(|t| f64_at(t, "decode_ms")).unwrap_or(0.0) / 1000.0,
+                batch_steps: None,
             })
         }
         // Maya names no draft totals; its finished requests each carry the
@@ -449,6 +450,7 @@ fn spec_from_requests(requests: Option<&Value>) -> Option<SpecMetrics> {
         n_decode: output,
         tokens_predicted: output,
         busy_secs: busy_ms / 1000.0,
+        batch_steps: None,
     })
 }
 

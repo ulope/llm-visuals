@@ -974,17 +974,27 @@ impl Renderer {
                 if let Some(o) = &d.live.ollama {
                     segs.extend(ollama_segments(o, d.perf.phase != Phase::Idle));
                 }
+                if let Some(h) = &d.live.hyperflare {
+                    segs.extend(hyperflare_segments(h));
+                }
                 if let Some(g) = &m.gguf {
-                    segs.push((4, vec![Span::styled(g.architecture.clone(), st(pal::TEXT))]));
+                    if !g.architecture.is_empty() {
+                        segs.push((4, vec![Span::styled(g.architecture.clone(), st(pal::TEXT))]));
+                    }
+                    // A Hyperflare core alone knows its layers, not its heads.
                     segs.push((
                         5,
-                        vec![
-                            Span::styled(
-                                format!("{}L × {}H", g.n_layers, g.n_heads),
-                                st(pal::TEXT),
-                            ),
-                            Span::styled(format!(" ({} KV)", g.n_kv_heads), st(pal::TEXT_DIM)),
-                        ],
+                        if g.n_heads == 0 {
+                            vec![Span::styled(format!("{}L", g.n_layers), st(pal::TEXT))]
+                        } else {
+                            vec![
+                                Span::styled(
+                                    format!("{}L × {}H", g.n_layers, g.n_heads),
+                                    st(pal::TEXT),
+                                ),
+                                Span::styled(format!(" ({} KV)", g.n_kv_heads), st(pal::TEXT_DIM)),
+                            ]
+                        },
                     ));
                     if let Some(lp) = g.layer_loop {
                         segs.push((
@@ -1010,7 +1020,11 @@ impl Renderer {
                         segs.push((
                             6,
                             vec![Span::styled(
-                                format!("MoE {}/{}", g.n_experts_used, g.n_experts),
+                                if g.n_experts_used > 0 {
+                                    format!("MoE {}/{}", g.n_experts_used, g.n_experts)
+                                } else {
+                                    format!("MoE {} experts", g.n_experts)
+                                },
                                 st(pal::VIOLET),
                             )],
                         ));
@@ -1588,8 +1602,11 @@ impl Renderer {
                 .copied()
                 .unwrap_or(g.vram_percent() / 100.0);
             // Replayed, the card's total is logged but not who holds it: no
-            // weights / KV split, the used share drawn as unattributed.
-            let split = d.replay.is_none();
+            // weights / KV split, the used share drawn as unattributed. A
+            // Hyperflare core with experts in host memory says what it
+            // holds as little.
+            let unknown = d.replay.is_none() && d.fade.split_unknown;
+            let split = d.replay.is_none() && !unknown;
             let weights = d.fade.weight_frac.get(gi).copied().unwrap_or(0.0).min(used);
             let weights = if split { weights } else { 0.0 };
             let kv = d.fade.kv_alloc_frac.get(gi).copied().unwrap_or(0.0);
@@ -1616,7 +1633,11 @@ impl Renderer {
             } else {
                 2 + 2 * tenants.len()
             };
-            let legend_w = if split && w > 78 + tenant_w { 22 } else { 0 };
+            let legend_w = if (split || unknown) && w > 78 + tenant_w {
+                22
+            } else {
+                0
+            };
             let bar_w = w
                 .saturating_sub(label.len() + txt.len() + legend_w + tenant_w)
                 .clamp(4, 40);
@@ -1668,7 +1689,12 @@ impl Renderer {
                     Style::default().fg(pal::c(pal::TEXT_MUTED)),
                 ));
             }
-            if legend_w > 0 {
+            if legend_w > 0 && unknown {
+                spans.push(Span::styled(
+                    " weights / KV unknown",
+                    Style::default().fg(pal::c(pal::TEXT_DIM)),
+                ));
+            } else if legend_w > 0 {
                 // Describe what actually occupies the card: the focused
                 // model if it lives here, else the tenant that does, never
                 // another engine's memory passed off as this model's KV.
@@ -2656,10 +2682,13 @@ impl Renderer {
             (((n_l + 2 * h - 1) / (2 * h)).max(1), true)
         };
         let n_slots = (n_l + layers_per_slot - 1) / layers_per_slot;
-        let title = if !is_moe {
+        let unknown = !is_moe && d.detected.is_some_and(DetectedModel::experts_unknown);
+        let title = if unknown {
+            " ◆ EXPERTS  layout unknown ".to_string()
+        } else if !is_moe {
             " ◆ EXPERTS  dense model ".to_string()
         } else {
-            let mut t = format!(" ◆ EXPERTS  {} of {} per token", f.n_experts_used, n_e);
+            let mut t = format!(" ◆ EXPERTS  {}", per_token(f.n_experts_used, n_e));
             match d.experts {
                 Some(e) if f.real_routing => {
                     t.push_str(&format!(
@@ -2668,6 +2697,11 @@ impl Renderer {
                         e.n_expert.max(n_e)
                     ));
                 }
+                // Nothing to stand in for: only the mover's swaps light it.
+                _ if f.n_experts_used == 0 && f.swaps_seen => {
+                    t.push_str(" · mover swaps, not routing")
+                }
+                _ if f.n_experts_used == 0 => t.push_str(" · routing not reported"),
                 _ => t.push_str(" · simulated"),
             }
             if per_block > 1 {
@@ -2679,18 +2713,28 @@ impl Renderer {
             t.push(' ');
             t
         };
-        let legend = Line::from(vec![
-            Span::styled(
-                " colour = time since routed  ",
-                Style::default().fg(pal::c(pal::TEXT_MUTED)),
-            ),
-            Span::styled("█", Style::default().fg(self.theme.map_intensity(1.0))),
-            Span::styled("█", Style::default().fg(self.theme.map_intensity(0.6))),
-            Span::styled("█", Style::default().fg(self.theme.map_intensity(0.3))),
-            Span::styled("█", Style::default().fg(self.theme.map_intensity(0.1))),
-            Span::styled(" now→cold ", Style::default().fg(pal::c(pal::TEXT_MUTED))),
-        ])
-        .right_aligned();
+        // A mover's swaps (Hyperflare) are drawn in a colour of their own,
+        // one no heat on this theme's map uses.
+        let swap_rgb = self.theme.apart_rgb();
+        let cold_rgb = self.theme.map_rgb(0.0);
+        let muted = Style::default().fg(pal::c(pal::TEXT_MUTED));
+        let mut legend_spans = Vec::new();
+        if f.swaps_seen {
+            legend_spans.push(Span::styled(" █", Style::default().fg(pal::c(swap_rgb))));
+            legend_spans.push(Span::styled(" swapped in ", muted));
+        }
+        // Without routing (or a stand-in for it) no block is lit by it.
+        if f.real_routing || f.n_experts_used > 0 {
+            legend_spans.extend([
+                Span::styled(" colour = time since routed  ", muted),
+                Span::styled("█", Style::default().fg(self.theme.map_intensity(1.0))),
+                Span::styled("█", Style::default().fg(self.theme.map_intensity(0.6))),
+                Span::styled("█", Style::default().fg(self.theme.map_intensity(0.3))),
+                Span::styled("█", Style::default().fg(self.theme.map_intensity(0.1))),
+                Span::styled(" now→cold ", muted),
+            ]);
+        }
+        let legend = Line::from(legend_spans).right_aligned();
         let (block, _) = with_right(panel(&title, pal::VIOLET), &title, legend, area);
         let mut inner = block.inner(area);
         frame.render_widget(block, area);
@@ -2708,6 +2752,15 @@ impl Renderer {
             let row = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
             inner.height -= 1;
             frame.render_widget(self.engram_line(e, table_bytes, row.width as usize), row);
+        }
+        if unknown {
+            frame.render_widget(
+                Paragraph::new(EXPERTS_UNKNOWN.join("\n"))
+                    .wrap(ratatui::widgets::Wrap { trim: true })
+                    .style(Style::default().fg(pal::c(pal::TEXT_DIM))),
+                inner,
+            );
+            return;
         }
         if !is_moe || n_l == 0 || inner.width < 8 || inner.height < 1 {
             frame.render_widget(
@@ -2737,6 +2790,25 @@ impl Renderer {
             }
             m
         };
+        let swap_heat = |slot: usize, b: usize| -> f32 {
+            let l0 = slot * layers_per_slot;
+            let l1 = (l0 + layers_per_slot).min(n_l);
+            let e0 = b * per_block;
+            let e1 = (e0 + per_block).min(n_e);
+            (l0..l1)
+                .filter_map(|l| f.swap.get(l))
+                .flat_map(|row| row.get(e0..e1).unwrap_or(&[]))
+                .fold(0.0f32, |m, &v| m.max(v))
+        };
+        // The hotter of the two decides a block's colour.
+        let colour = |slot: usize, b: usize| {
+            let (h, w) = (heat(slot, b), swap_heat(slot, b));
+            if w > 0.02 && w >= h {
+                pal::c(pal::lerp_rgb(cold_rgb, swap_rgb, 0.35 + 0.65 * w))
+            } else {
+                self.theme.map_intensity(h)
+            }
+        };
         let gap_style = Style::default().bg(pal::c(pal::chrome().bg));
         let mut lines: Vec<Line> = Vec::with_capacity(h);
         let text_rows = if half { (n_slots + 1) / 2 } else { n_slots };
@@ -2749,14 +2821,15 @@ impl Renderer {
                 Style::default().fg(pal::c(pal::TEXT_MUTED)),
             )];
             for b in 0..n_blocks {
-                let ht = heat(top, b);
                 let style = if half {
-                    let hb = if bot < n_slots { heat(bot, b) } else { 0.0 };
-                    Style::default()
-                        .fg(self.theme.map_intensity(ht))
-                        .bg(self.theme.map_intensity(hb))
+                    let below = if bot < n_slots {
+                        colour(bot, b)
+                    } else {
+                        self.theme.map_intensity(0.0)
+                    };
+                    Style::default().fg(colour(top, b)).bg(below)
                 } else {
-                    Style::default().bg(self.theme.map_intensity(ht))
+                    Style::default().bg(colour(top, b))
                 };
                 let ch = if half { "▀" } else { " " };
                 spans.push(Span::styled(ch.repeat(bw), style));
@@ -2807,11 +2880,14 @@ impl Renderer {
             )
         });
 
-        let mut title = format!(
-            " ◆ EXPERT LANDSCAPE  {} of {} per token",
-            f.n_experts_used, n_e
-        );
-        title.push_str(if live { " · live" } else { " · simulated" });
+        let mut title = format!(" ◆ EXPERT LANDSCAPE  {}", per_token(f.n_experts_used, n_e));
+        title.push_str(if live {
+            " · live"
+        } else if f.n_experts_used == 0 {
+            " · routing not reported"
+        } else {
+            " · simulated"
+        });
         if grid.per_block > 1 {
             title.push_str(&format!(" · {}/block", grid.per_block));
         }
@@ -2834,6 +2910,11 @@ impl Renderer {
                 Span::styled("█", Style::default().fg(self.theme.map_intensity(0.3))),
                 Span::styled(" routed now→cold ", muted),
             ])
+        } else if f.n_experts_used == 0 {
+            Line::from(Span::styled(
+                " no hit counts, no routing: nothing to stand up ",
+                muted,
+            ))
         } else {
             Line::from(Span::styled(
                 " no /experts: heights unknown, picks are a stand-in ",
@@ -3017,18 +3098,26 @@ impl Renderer {
         let bal = live.map(Balance::of);
         let mut title = " ◆ EXPERT BALANCE".to_string();
         if n_e > 1 {
-            title.push_str(&format!("  {} of {} per token", f.n_experts_used, n_e));
+            title.push_str(&format!("  {}", per_token(f.n_experts_used, n_e)));
         }
         let why: Option<Vec<&str>> = if !d.attention.is_empty() {
             Some(vec![
                 "the attention bridge streams a dense model: no router to balance",
             ])
+        } else if n_e <= 1 && d.detected.is_some_and(DetectedModel::experts_unknown) {
+            Some(EXPERTS_UNKNOWN.to_vec())
         } else if n_e <= 1 {
             Some(vec![if f.n_layers == 0 {
                 "waiting on model metadata"
             } else {
                 "no expert routing — this model is dense (every token uses every FFN)"
             }])
+        } else if bal.is_none() && d.detected.is_some_and(|m| m.engine == "hyperflare") {
+            Some(vec![
+                "needs the router's hit counts per expert, which Hyperflare does not export.",
+                "",
+                "Without them there is nothing real to measure, so nothing is drawn here.",
+            ])
         } else if bal.is_none() {
             Some(vec![
                 "needs the router's hit counts, which only the patched llama-server reports:",
@@ -3052,7 +3141,10 @@ impl Renderer {
                 .into_iter()
                 .map(|l| Line::from(Span::styled(l, dim)))
                 .collect();
-            frame.render_widget(Paragraph::new(text), inner);
+            frame.render_widget(
+                Paragraph::new(text).wrap(ratatui::widgets::Wrap { trim: true }),
+                inner,
+            );
             return;
         }
         let b = bal.expect("checked above");
@@ -4514,6 +4606,12 @@ impl Renderer {
                     None => badge.to_string(),
                 }
             }
+            // A Hyperflare server that released its GPU memory.
+            None if p.phase == Phase::Idle
+                && m.live.hyperflare.as_ref().is_some_and(|h| h.sleeping) =>
+            {
+                "asleep".to_string()
+            }
             _ => badge.to_string(),
         };
         let counters = counters_of(ps);
@@ -4850,7 +4948,11 @@ impl Renderer {
             if g.is_moe() {
                 lines.push(kv(
                     "moe",
-                    format!("{}/{} experts", g.n_experts_used, g.n_experts),
+                    if g.n_experts_used > 0 {
+                        format!("{}/{} experts", g.n_experts_used, g.n_experts)
+                    } else {
+                        format!("{} experts", g.n_experts)
+                    },
                     pal::VIOLET,
                 ));
             }
@@ -5049,21 +5151,29 @@ impl Renderer {
         if let Some(a) = host.mem_available_bytes {
             facts.push(fact("avail", gb(a), pal::TEXT));
         }
+        // Hyperflare counts the weights it copies out of host RAM itself
+        // (tiered experts): that stream is measured, not estimated.
+        let measured = layout.measured_ram_gb_s.is_some();
+        if measured {
+            facts.push(dim("copied to the GPUs".into()));
+        }
         stages.push(Stage {
             id: StageId::Ram,
             title: "RAM",
             accent: pal::VIOLET,
             value: fmt_compact(bw.ram.value),
             unit: "GB/s",
-            tag: "est",
+            tag: if measured { "" } else { "est" },
             channels: vec![Channel {
-                label: "cpu".into(),
+                label: if measured { "→gpu" } else { "cpu" }.into(),
                 meter: &bw.ram,
                 text: fmt_compact(bw.ram.value),
             }],
             facts,
-            missing: if layout.known {
+            missing: if layout.known || measured {
                 None
+            } else if d.live.hyperflare.is_some() {
+                Some("the core declares\nno bytes per step".into())
             } else {
                 Some("no tensor table".into())
             },
@@ -5301,10 +5411,30 @@ impl Renderer {
             .detected
             .and_then(|m| m.tensors.as_ref())
             .is_some_and(|t| t.estimated);
-        let right_txt = if layout.known {
+        // Hyperflare: the core's payload sizes, and the bytes per step it
+        // declares.
+        let flare = d.live.hyperflare.is_some();
+        let sized = d.detected.is_some_and(|m| m.tensors.is_some());
+        // A core larger than its cards keeps experts in host memory.
+        let tiered = flare && d.fade.split_unknown;
+        let right_txt = if layout.known && flare && !sized {
             format!(
-                "{} {:.1} GB · {:.1} GB per step · {}",
-                if est {
+                " {:.1} GB per step as the core declares · {}",
+                layout.active_bytes as f32 / 1e9,
+                if unified {
+                    "all in the unified pool "
+                } else if tiered {
+                    "placement unknown "
+                } else {
+                    "all in VRAM "
+                }
+            )
+        } else if layout.known {
+            format!(
+                "{} {:.1} GB · {:.1} GB per step{} · {}",
+                if flare {
+                    " est from core payloads:".to_string()
+                } else if est {
                     " est from safetensors:".to_string()
                 } else {
                     format!(
@@ -5317,14 +5447,21 @@ impl Renderer {
                 },
                 layout.total_bytes as f32 / 1e9,
                 layout.active_bytes as f32 / 1e9,
+                if flare { " declared" } else { "" },
                 if layout.cpu_bytes > layout.total_bytes / 50 {
                     format!("{} on CPU ", fmt_cpu_side(layout).replace('G', " GB"))
+                } else if tiered {
+                    "experts partly in host RAM ".into()
                 } else if unified {
                     "all in the unified pool ".into()
                 } else {
                     "all in VRAM ".into()
                 }
             )
+        } else if flare && layout.measured_ram_gb_s.is_some() {
+            " the core declares no bytes per step: VRAM stream unknown ".into()
+        } else if flare {
+            " the core declares no bytes per step: RAM / VRAM streams unknown ".into()
         } else {
             " no tensor table: RAM / VRAM streams unknown ".into()
         };
@@ -5591,7 +5728,16 @@ impl Renderer {
         };
         let title = " ◆ BOTTLENECK ";
         let layout = &d.perf.bw.layout;
-        let note_text = if !layout.known {
+        let flare = d.live.hyperflare.is_some();
+        let note_text = if flare && !layout.known && layout.measured_ram_gb_s.is_some() {
+            " RAM = weights the server copied to its GPUs · VRAM needs the core's bytes per step "
+        } else if flare && !layout.known {
+            " RAM / VRAM streams need the bytes per step the core declares "
+        } else if flare && layout.measured_ram_gb_s.is_some() {
+            " RAM = weights the server copied to its GPUs · VRAM = bytes per step as the core declares × steps per s "
+        } else if flare {
+            " RAM / VRAM streams = bytes per step as the core declares × steps per s "
+        } else if !layout.known {
             " RAM / VRAM streams need a GGUF or safetensors tensor table "
         } else if d
             .detected
@@ -6332,6 +6478,53 @@ fn counters_of(ps: Option<&ollama::Status>) -> bool {
     ps.map_or(true, |o| o.counters)
 }
 
+/// `6 of 384 per token`, or `384 per layer` when the model does not say
+/// how many a token takes (a Flare core records its experts, not its top-k).
+fn per_token(k: usize, n: usize) -> String {
+    if k > 0 {
+        format!("{k} of {n} per token")
+    } else {
+        format!("{n} per layer")
+    }
+}
+
+/// What the experts panels say about a Hyperflare core without a
+/// prepared-weight catalog (and no source checkpoint `config.json` found).
+const EXPERTS_UNKNOWN: [&str; 2] = [
+    "expert layout unknown: this core carries no catalog of its prepared weights, \
+     the only place a core records its experts.",
+    "Whether the model routes experts, and how many, cannot be read from it.",
+];
+
+/// Hyperflare's own state in the header: asleep (its GPU memory released
+/// until a request or `POST /v1/wake_up` brings it back), and requests
+/// waiting for a model slot or to be readmitted.
+fn hyperflare_segments(h: &crate::hyperflare::Status) -> Vec<(u8, Vec<Span<'static>>)> {
+    let st = |rgb| Style::default().fg(pal::c(rgb));
+    let mut segs = Vec::new();
+    if h.sleeping {
+        segs.push((
+            9,
+            vec![Span::styled(
+                "asleep",
+                st(pal::AMBER).add_modifier(Modifier::BOLD),
+            )],
+        ));
+    }
+    let waiting = h.pending + h.parked;
+    if waiting > 0 {
+        let mut seg = vec![Span::styled(format!("{waiting} queued"), st(pal::AMBER))];
+        if h.slots > 0 {
+            seg.push(Span::styled(
+                format!(" ({}/{} slots busy)", h.active, h.slots),
+                st(pal::TEXT_DIM),
+            ));
+        }
+        segs.push((7, seg));
+    }
+    segs
+}
+
 /// Header segments for an Ollama model, with their keep priorities: when
 /// it unloads (kept longest: a model about to vanish is news), where it
 /// runs, and its size class.
@@ -6692,6 +6885,8 @@ mod tests {
             weight_frac: vec![0.5],
             kv_alloc_frac: vec![0.1],
             model_owned: vec![true],
+            split_unknown: false,
+            expert_swap: None,
             ctx_used: 100,
             ctx_max: 4096,
             n_experts: n_e,
@@ -7233,6 +7428,92 @@ mod tests {
             .iter()
             .map(|s| s.content.as_ref())
             .collect()
+    }
+
+    /// The whole screen with one 256 GB card 98% used, its weights / KV
+    /// split known or not.
+    fn vram_split_text(split_unknown: bool) -> String {
+        let gpus = [GpuStats {
+            name: "GB300".into(),
+            mem_total_mb: 256_000,
+            mem_used_mb: 251_000,
+            ..Default::default()
+        }];
+        let (perf, live) = (PerfTracker::new(), LiveStats::default());
+        let mut fade = FadeState::new();
+        fade.vram = vec![0.98];
+        fade.weight_frac = vec![0.6];
+        fade.kv_alloc_frac = vec![0.38];
+        fade.model_owned = vec![true];
+        fade.split_unknown = split_unknown;
+        let (attention, generated) = (TokenBuffer::new(8), GeneratedText::new());
+        let camera = Camera::new();
+        let dash = Dashboard {
+            models: &[],
+            focus: 0,
+            detected: None,
+            gpus: &gpus,
+            gpu_error: None,
+            fade: &fade,
+            perf: &perf,
+            live: &live,
+            attention: &attention,
+            generated: &generated,
+            num_layers: 0,
+            num_heads: 0,
+            view: ViewMode::All,
+            camera: &camera,
+            status: "",
+            theme_name: "defrag",
+            demo: false,
+            experts: None,
+            gpu_backend: None,
+            settings: None,
+            log: None,
+            ctx_speed: None,
+            alerts: &[],
+            alert_banner: None,
+            energy: &GpuEnergy::default(),
+            regress_off: None,
+            replay: None,
+            bench: None,
+            bench_running: false,
+            gpu_info: None,
+            gpu_hist: &GPU_HIST_NONE,
+            gpu_sel: 0,
+            gpu_scroll: 0,
+        };
+        let renderer = Renderer::new(pal::get_theme("defrag"), 0, 0, 1);
+        let (w, h) = (150, 46);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        terminal
+            .draw(|frame| renderer.render_view(frame, frame.area(), &dash))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn vram_split_unknown_is_not_drawn_as_weights() {
+        let known = vram_split_text(false);
+        assert!(
+            known.contains(" w 150.0G") && known.contains(" kv 95.0G"),
+            "{known}"
+        );
+        // A tiered core: the used share stands unattributed, and says why.
+        let unknown = vram_split_text(true);
+        assert!(unknown.contains("weights / KV unknown"), "{unknown}");
+        assert!(
+            !unknown.contains(" w 150.0G") && !unknown.contains(" kv 95"),
+            "{unknown}"
+        );
     }
 
     #[test]

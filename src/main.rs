@@ -15,6 +15,7 @@ mod gpu;
 mod gpuinfo;
 mod headless;
 mod host;
+mod hyperflare;
 mod koboldcpp;
 mod landscape;
 mod layers;
@@ -279,6 +280,10 @@ async fn discover(args: &Args, auth: &HttpAuth) -> (Vec<DetectedModel>, Option<S
                     fm.gguf = m.gguf;
                     fm.tensors = m.tensors;
                     fm.offload = m.offload;
+                } else if fm.engine == "hyperflare" && fm.tensors.is_none() {
+                    // The checkpoint's config came by port; the core's
+                    // weight bytes came from the process's own reference.
+                    fm.tensors = m.tensors;
                 }
                 // An endpoint probe reads `/v1/models` only; RustingStrata's
                 // `owned_by` says "strata" and its process scan is the one
@@ -334,6 +339,26 @@ async fn discover(args: &Args, auth: &HttpAuth) -> (Vec<DetectedModel>, Option<S
                         model.name = alias;
                     }
                 }
+            }
+        }
+    }
+    // A Hyperflare server's model card says its context window and whether it
+    // takes images, and names the model identity its core is cached under.
+    let mut cards = tokio::task::JoinSet::new();
+    for (index, model) in found.iter().enumerate() {
+        if model.engine == "hyperflare" {
+            if let Some(port) = model.port {
+                let auth = auth_for(model, auth);
+                let host = model.host.clone();
+                cards
+                    .spawn(async move { (index, hyperflare::poll_card(&host, port, &auth).await) });
+            }
+        }
+    }
+    while let Some(result) = cards.join_next().await {
+        if let Ok((index, Some(card))) = result {
+            if let Some(model) = found.get_mut(index) {
+                model_detect::apply_hyperflare_card(model, &card);
             }
         }
     }
@@ -770,6 +795,87 @@ async fn poll_server(
             tokio::time::sleep(sleep).await;
         }
     }
+    if model.engine == "hyperflare" {
+        // Hyperflare's counters move per model step, as vLLM's do, so the
+        // vLLM adapter follows the request. `/metrics` needs no key; the
+        // model card (context window, prefill chunk) is asked for until it
+        // answers, since the server takes minutes to load a core and
+        // listens only once it has.
+        let mut adapter = vllm::VllmAdapter::new();
+        let mut mover = hyperflare::MoverWindow::default();
+        let mut stream = hyperflare::StreamWindow::default();
+        // Where the mover's layers sit in the model: from the core's
+        // catalog, read once, off the async workers (it is a file read and
+        // a decompression).
+        let dynamic_layers = match model.path.clone() {
+            Some(path) => tokio::task::spawn_blocking(move || {
+                hyperflare::read_catalog(&path).map(|c| c.dynamic_layers)
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let mut swaps = hyperflare::SwapTracker::default();
+        let mut ctx_max = model.ctx_max.unwrap_or(0);
+        let mut prefill_chunk = 0usize;
+        let mut card_due = Instant::now();
+        let mut have_card = false;
+        let mut misses = 0u32;
+        loop {
+            if !have_card && Instant::now() >= card_due {
+                card_due = Instant::now() + Duration::from_secs(5);
+                if let Some(card) = hyperflare::poll_card(&model.host, port, &auth).await {
+                    have_card = true;
+                    if let Some(n) = card.max_model_len {
+                        ctx_max = n;
+                    }
+                    prefill_chunk = card.prefill_chunk.unwrap_or(0);
+                }
+            }
+            if let Some(scrape) = hyperflare::poll_metrics(&model.host, port, &auth).await {
+                misses = 0;
+                let (mut stats, spec) = adapter.observe(&scrape.counters);
+                stats.ctx_max = ctx_max;
+                stats.n_slots = scrape.status.slots as usize;
+                stats.slots_busy = scrape.status.active as usize;
+                stats.tiers = mover.observe(&scrape, Instant::now());
+                stats.expert_swap = swaps.observe(scrape.mover, &dynamic_layers);
+                // The engine-wide counters give the rates: the request the
+                // adapter follows is re-anchored at every completion.
+                stats.engine_generated = Some(scrape.counters.generation_total.max(0.0) as u64);
+                stats.engine_prefilled = Some(scrape.counters.prompt_total.max(0.0) as u64);
+                let mut status = scrape.status;
+                status.prefill_chunk = prefill_chunk;
+                status.ram_stream_gb_s =
+                    stream.observe(scrape.host_to_device_bytes, Instant::now());
+                stats.hyperflare = Some(status);
+                let _ = live_tx.try_send((pid, stats));
+                if let Some(mut m) = spec {
+                    m.batch_steps = scrape.speculative_rounds;
+                    let _ = spec_tx.try_send((pid, m));
+                }
+            } else {
+                misses = misses.saturating_add(1);
+                if misses == 3 {
+                    let denied = observe::auth_refusal(&model.host, port, &auth, "/metrics").await;
+                    let stats = LiveStats {
+                        ctx_max,
+                        auth_denied: denied,
+                        ..Default::default()
+                    };
+                    let _ = live_tx.try_send((pid, stats));
+                }
+            }
+            let delay = if misses >= 3 {
+                poll.max(Duration::from_secs(2))
+            } else {
+                poll
+            };
+            tokio::time::sleep(delay).await;
+        }
+    }
     if model.engine == "mlx_lm" {
         // MLX-LM's server keeps no counters: the context limit is all there
         // is to send, and the throughput panel says why it stays empty.
@@ -990,6 +1096,9 @@ fn tick_bandwidth(
             if layout.known {
                 layout.cpu_bytes = p.cpu_bytes().min(layout.total_bytes);
             }
+        }
+        if let Some(h) = slot.live.hyperflare.as_ref() {
+            bandwidth::apply_declared(&mut layout, &slot.model, gpus, h);
         }
         let clock = replay.map_or(now, |r| r.hud().now);
         slot.perf.tick_bandwidth(&layout, clock, dt);
@@ -2582,14 +2691,26 @@ fn vllm_declared_gb(model: &DetectedModel, system_ram_mb: u64) -> Option<f32> {
     }
 }
 
+/// The weight bytes of a Hyperflare core, as its payloads' sizes say
+/// (`hyperflare::read_core`): what its server holds besides a KV pool whose
+/// size it does not report.
+fn hyperflare_core_gb(model: &DetectedModel) -> Option<f32> {
+    if model.engine != "hyperflare" {
+        return None;
+    }
+    let t = model.tensors.as_ref()?;
+    Some(t.total_bytes as f32 / 1024f32.powi(3))
+}
+
 /// Occupancy for the unified-memory bar, summed over the models: what each
 /// server reports through `/v1/loads`, or failing that what a vLLM server
-/// declares. A model with neither adds nothing, and `None` when none has
-/// either: a llama.cpp-only box keeps showing zeros.
+/// or a Hyperflare core declares. A model with neither adds nothing, and
+/// `None` when none has either: a llama.cpp-only box keeps showing zeros.
 fn unified_occupancy_gb(slots: &[ModelSlot], system_ram_mb: u64) -> Option<f32> {
     slots.iter().fold(None, |acc, s| {
         server_reported_gb(std::iter::once(&s.live))
             .or_else(|| vllm_declared_gb(&s.model, system_ram_mb))
+            .or_else(|| hyperflare_core_gb(&s.model))
             .map(|part| acc.unwrap_or(0.0) + part)
             .or(acc)
     })
@@ -2602,7 +2723,8 @@ fn fade_sample_from_live(
     kv_buckets: usize,
 ) -> FadeSample {
     let n_layers = detected.map(|d| d.n_layers()).unwrap_or(0);
-    let n_exp_used = detected.map(|d| d.n_experts_used()).unwrap_or(1).max(1);
+    // 0 when the model does not say how many experts a token takes.
+    let n_exp_used = detected.map(|d| d.n_experts_used()).unwrap_or(0);
     let n_exp_total = detected
         .map(|d| d.n_experts())
         .unwrap_or(0)
@@ -2661,6 +2783,14 @@ fn fade_sample_from_live(
     let file_mb = live
         .weight_gb
         .map(|g| (g * 1024.0) as u64)
+        // A Hyperflare core's path is its directory or packed file, which
+        // also holds kernels, graphs and RAM-side tables: its weight
+        // payloads were sized at detection.
+        .or_else(|| {
+            detected
+                .and_then(hyperflare_core_gb)
+                .map(|g| (g * 1024.0) as u64)
+        })
         .or_else(|| {
             detected.and_then(|d| d.path.as_ref()).and_then(|p| {
                 // A GGUF checkpoint is a single file; a served HF model is a
@@ -2742,6 +2872,14 @@ fn fade_sample_from_live(
             kv_alloc_frac[i] = (used_f - weight_frac[i]).max(0.0);
         }
     }
+    // A Hyperflare core that does not fit its cards keeps experts in host
+    // memory: which part of what it holds is weights is not known, and any
+    // split drawn would be made up.
+    let split_unknown = detected.is_some_and(|d| bandwidth::flare_split_unknown(d, gpu));
+    if split_unknown {
+        weight_frac.iter_mut().for_each(|w| *w = 0.0);
+        kv_alloc_frac.iter_mut().for_each(|k| *k = 0.0);
+    }
     FadeSample {
         layer_target,
         layer_gpu,
@@ -2756,6 +2894,8 @@ fn fade_sample_from_live(
         weight_frac,
         kv_alloc_frac,
         model_owned,
+        split_unknown,
+        expert_swap: live.expert_swap.map(|w| (w.layer, w.expert, w.seq)),
         ctx_used: used,
         ctx_max,
         n_experts: n_exp_total,

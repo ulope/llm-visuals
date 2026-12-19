@@ -334,6 +334,13 @@ pub struct PerfTracker {
     last_gpu: Option<Instant>,
     decode_win: RateWindow,
     prefill_win: RateWindow,
+    /// Rates of the engine-wide counters (`LiveStats::engine_generated` /
+    /// `engine_prefilled`): never cleared at a request boundary.
+    engine_decode_win: RateWindow,
+    engine_prefill_win: RateWindow,
+    /// Engine-wide tokens since the dashboard attached.
+    engine_decoded: u64,
+    engine_prefilled: u64,
     decode_guard: RateGuard,
     prefill_guard: RateGuard,
     pub phase: Phase,
@@ -381,6 +388,8 @@ pub struct SpecStats {
     draft_win: RateWindow,
     accept_win: RateWindow,
     steps_win: RateWindow,
+    /// Batch-level verification passes (`SpecMetrics::batch_steps`).
+    batch_win: RateWindow,
     last_time: Option<Instant>,
     /// Windowed acceptance rate (0..1), and its history for the sparkline.
     pub accept_rate: f32,
@@ -400,6 +409,7 @@ impl SpecStats {
             draft_win: RateWindow::new(Duration::from_millis(1500)),
             accept_win: RateWindow::new(Duration::from_millis(1500)),
             steps_win: RateWindow::new(Duration::from_millis(1500)),
+            batch_win: RateWindow::new(Duration::from_millis(1500)),
             last_time: None,
             accept_rate: 0.0,
             accept_hist: VecDeque::with_capacity(HISTORY),
@@ -446,7 +456,16 @@ impl SpecStats {
             let acc = self.accept_win.rate(now);
             let steps = self.steps_win.rate(now);
             self.drafts_per_sec = drafts;
-            self.steps_per_sec = steps;
+            // A server that counts its batch's passes apart (Hyperflare)
+            // shows those: one pass verifies every request in the batch,
+            // and reads the weights once.
+            self.steps_per_sec = match (m.batch_steps, prev.batch_steps) {
+                (Some(b), Some(p)) => {
+                    self.batch_win.push(t0, now, d(b, p));
+                    self.batch_win.rate(now)
+                }
+                _ => steps,
+            };
             // Only while drafting: an idle window keeps the last measured
             // acceptance (shown muted) instead of reading as 0%, and the
             // sparkline stays a real trace.
@@ -604,6 +623,10 @@ pub struct WeightLayout {
     /// The cards read their shares at once (tensor parallel, llama.cpp
     /// `--split-mode row`) rather than one after another (a layer split).
     pub parallel: bool,
+    /// Weights read out of system RAM per second as the server measured
+    /// them (Hyperflare copying tiered experts to its GPUs): the RAM stream
+    /// itself, not bytes per step times a step rate.
+    pub measured_ram_gb_s: Option<f32>,
 }
 
 impl WeightLayout {
@@ -780,6 +803,10 @@ impl PerfTracker {
             last_gpu: None,
             decode_win: RateWindow::new(Duration::from_millis(1000)),
             prefill_win: RateWindow::new(Duration::from_millis(600)),
+            engine_decode_win: RateWindow::new(Duration::from_millis(1000)),
+            engine_prefill_win: RateWindow::new(Duration::from_millis(1000)),
+            engine_decoded: 0,
+            engine_prefilled: 0,
             decode_guard: RateGuard::new(DECODE_IMPOSSIBLE_TPS, true),
             prefill_guard: RateGuard::new(PREFILL_IMPOSSIBLE_TPS, false),
             phase: Phase::Idle,
@@ -839,6 +866,7 @@ impl PerfTracker {
         } else {
             (0.0, 0.0)
         };
+        let ram = layout.measured_ram_gb_s.unwrap_or(ram);
         let peak = if layout.known {
             layout.vram_peak_gb_s(&self.bw.vram_peak)
         } else {
@@ -977,10 +1005,25 @@ impl PerfTracker {
             s.prompt_processed
         };
 
+        // Engine-wide counters, where the server has them: deltas across
+        // request boundaries too (a restart that rewinds them counts 0).
+        let engine_delta = |cur: Option<u64>, before: Option<u64>| {
+            cur.zip(before).map(|(c, b)| c.saturating_sub(b) as usize)
+        };
+        let eng_dec = engine_delta(s.engine_generated, prev.engine_generated);
+        let eng_pre = engine_delta(s.engine_prefilled, prev.engine_prefilled);
+
         self.phase = if !s.processing {
             Phase::Idle
         } else if s.phase_unknown {
             Phase::Busy
+        } else if let (Some(dd), Some(dp)) = (eng_dec, eng_pre) {
+            // The batch decides: any generated token is decode work.
+            if dd > 0 || (dp == 0 && self.phase == Phase::Decode) {
+                Phase::Decode
+            } else {
+                Phase::Prefill
+            }
         } else if d_dec > 0 || (s.decoded > 0 && d_pre == 0) {
             Phase::Decode
         } else {
@@ -1007,11 +1050,23 @@ impl PerfTracker {
         if let Some(rate) = s.prefill_tps {
             prefill_tps = rate;
         }
+        // Engine-wide counters are the whole batch's tokens: no request
+        // boundary to lose them at.
+        if let Some(d) = eng_dec {
+            self.engine_decode_win.push(t0, now, d);
+            self.engine_decoded += d as u64;
+            decode_tps = self.engine_decode_win.rate(now);
+        }
+        if let Some(d) = eng_pre {
+            self.engine_prefill_win.push(t0, now, d);
+            self.engine_prefilled += d as u64;
+            prefill_tps = self.engine_prefill_win.rate(now);
+        }
         // Same for decode: vLLM's generation counter moves only on the
         // completion poll — which is exactly when the window above was
         // cleared — so use the measured ITL sum (one sample per decode
         // step, i.e. decoded - 1 of them).
-        if !s.processing && s.itl_sum > 0.0 && d_dec > 1 {
+        if !s.processing && s.itl_sum > 0.0 && d_dec > 1 && eng_dec.is_none() {
             decode_tps = decode_tps.max((d_dec - 1) as f32 / s.itl_sum as f32);
         }
         // Every source above can carry an impossible sample — a slot
@@ -1042,6 +1097,13 @@ impl PerfTracker {
         push(&mut self.prefill_hist, self.prefill_tps);
         self.session_decoded += d_dec as u64;
         self.session_prefilled += d_pre as u64;
+        // The engine counted every token, those around a re-anchor included.
+        if eng_dec.is_some() {
+            self.session_decoded = self.engine_decoded;
+        }
+        if eng_pre.is_some() {
+            self.session_prefilled = self.engine_prefilled;
+        }
 
         if let Some(cur) = self.current.as_mut() {
             // The slot can still carry the previous request's prompt size on
@@ -1782,6 +1844,7 @@ mod tests {
             n_decode: 0,
             tokens_predicted: a + s,
             busy_secs: 0.0,
+            batch_steps: None,
         };
         p.observe_spec(&m(100, 60, 100), t0);
         p.observe_spec(&m(120, 75, 120), t0 + Duration::from_millis(200));
@@ -1799,6 +1862,60 @@ mod tests {
     }
 
     #[test]
+    fn engine_counters_keep_the_rate_across_request_boundaries() {
+        // 32 requests in flight on an engine-wide counter: the request the
+        // adapter follows changes every poll, the batch's tokens do not.
+        let mut p = PerfTracker::new();
+        let t0 = Instant::now();
+        for i in 0..20u64 {
+            let s = LiveStats {
+                processing: true,
+                id_task: i as i64,
+                prompt_tokens: 100,
+                prompt_processed: 0,
+                decoded: 7,
+                decoded_present: true,
+                engine_generated: Some(i * 500),
+                engine_prefilled: Some(i * 100),
+                ..Default::default()
+            };
+            p.observe(&s, t0 + Duration::from_millis(200 * i));
+        }
+        // 500 generated and 100 prefilled per 200 ms poll.
+        assert!((p.decode_tps - 2500.0).abs() < 1.0, "{}", p.decode_tps);
+        assert!((p.prefill_tps - 500.0).abs() < 1.0, "{}", p.prefill_tps);
+        assert_eq!(p.phase, Phase::Decode);
+        assert_eq!(p.session_decoded, 19 * 500);
+        assert_eq!(p.session_prefilled, 19 * 100);
+    }
+
+    #[test]
+    fn spec_stats_batch_steps() {
+        // Hyperflare: 32 requests verified per pass. Accepted per step is
+        // per request round; the steps shown are passes.
+        let mut p = PerfTracker::new();
+        let t0 = Instant::now();
+        let m = |rounds: u64, passes: u64| SpecMetrics {
+            draft_tokens: rounds * 3,
+            accepted: rounds * 2,
+            verify_steps: rounds,
+            n_decode: 0,
+            tokens_predicted: rounds * 3,
+            busy_secs: 0.0,
+            batch_steps: Some(passes),
+        };
+        p.observe_spec(&m(0, 0), t0);
+        p.observe_spec(&m(192, 6), t0 + Duration::from_millis(200));
+        p.observe_spec(&m(384, 12), t0 + Duration::from_millis(400));
+        assert!((p.spec.mean_accepted - 2.0).abs() < 1e-3);
+        assert!(
+            (p.spec.steps_per_sec - 30.0).abs() < 0.5,
+            "{}",
+            p.spec.steps_per_sec
+        );
+    }
+
+    #[test]
     fn spec_stats_completion_only_counters() {
         // Strata: the whole request's drafts land on one poll, with the
         // server's decode time to spread them over.
@@ -1811,6 +1928,7 @@ mod tests {
             n_decode: 0,
             tokens_predicted: a + s,
             busy_secs: busy,
+            batch_steps: None,
         };
         p.observe_spec(&m(0, 0, 0, 0.0), t0);
         p.observe_spec(&m(300, 150, 100, 5.0), t0 + Duration::from_millis(400));

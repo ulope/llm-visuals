@@ -183,9 +183,14 @@ fn engine_threads(
 }
 
 /// Weights read out of system RAM, GB/s, and where the figure comes from:
-/// the tensor table's estimate when the layout is known, else Maya's expert
-/// tiers (`ExpertTiers::ram_stream_gb_s`), else nothing.
+/// what the server measured (Hyperflare's copies of tiered experts to its
+/// GPUs), else the tensor table's estimate when the layout is known, else
+/// Maya's expert tiers (`ExpertTiers::ram_stream_gb_s`), else nothing.
 fn ram_stream(perf: &PerfTracker, live: &LiveStats) -> (Option<f64>, Option<&'static str>) {
+    // Hyperflare counts the weights it copies out of host RAM itself.
+    if perf.bw.layout.measured_ram_gb_s.is_some() {
+        return (f(perf.bw.ram.value), Some("engine"));
+    }
     if perf.bw.layout.known {
         return (f(perf.bw.ram.value), Some("estimated"));
     }

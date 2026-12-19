@@ -145,6 +145,18 @@ impl DetectedModel {
     pub fn n_experts_used(&self) -> usize {
         self.gguf.as_ref().map(|g| g.n_experts_used).unwrap_or(0)
     }
+
+    /// Whether the model's experts are unknown rather than absent: a
+    /// Hyperflare core known only by its layer payloads (no prepared-weight
+    /// catalog showing experts, no checkpoint `config.json`) may well be a
+    /// mixture of experts.
+    pub fn experts_unknown(&self) -> bool {
+        self.engine == "hyperflare"
+            && self
+                .gguf
+                .as_ref()
+                .map_or(true, |g| g.n_heads == 0 && g.n_experts == 0)
+    }
 }
 
 /// Populate model identity and tensor metadata after a model path is learned
@@ -488,6 +500,230 @@ fn container_port(pid: u32, parsed: &ParsedCmd, cmdline: &str) -> Option<u16> {
         }
     }
     resolve_container_host_port(pid, port, port.unwrap_or(default))
+}
+
+/// Whether this is `flare run` serving a prepared core (rather than
+/// `ignition debug-serve` serving a checkpoint).
+fn serves_flare_core(m: &DetectedModel) -> bool {
+    m.engine == "hyperflare" && crate::hyperflare::launch(&m.cmdline).is_some_and(|l| !l.ignition)
+}
+
+/// Where a Hyperflare server keeps its configuration and model cache: its
+/// own home directory (from its environment), else ours.
+fn hyperflare_home(pid: u32) -> Option<PathBuf> {
+    let env = vision::read_environ(pid);
+    env.get("HOME")
+        .or_else(|| env.get("USERPROFILE"))
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from)
+        })
+}
+
+/// What a `flare run` process takes from outside its command line: the
+/// listener and key in `config.toml` (`[server]`), a key file named relative
+/// to its working directory, and the core a cache reference names.
+fn apply_hyperflare_process(m: &mut DetectedModel) {
+    let Some(launch) = crate::hyperflare::launch(&m.cmdline) else {
+        return;
+    };
+    let Some(home) = hyperflare_home(m.pid) else {
+        return;
+    };
+    let cwd = process_cwd(m.pid);
+    let cfg = crate::hyperflare::read_config(&crate::hyperflare::config_path(
+        &launch,
+        &home,
+        cwd.as_deref(),
+    ));
+    if launch.bind.is_none() {
+        if !launch.named_port {
+            if let Some(port) = cfg.port {
+                m.port = Some(port);
+            }
+        }
+        if !launch.named_host {
+            if let Some(host) = &cfg.host {
+                m.host = connect_host(host);
+            }
+        }
+    }
+    // `--api-key-file` overrides `[server] api_key`, and a relative one is
+    // the server's working directory's.
+    let read_key = |path: &str| {
+        std::fs::read_to_string(crate::hyperflare::expand(path, &home, cwd.as_deref()))
+            .ok()
+            .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+            .filter(|k| !k.is_empty())
+    };
+    let toks: Vec<&str> = m.cmdline.split_whitespace().collect();
+    let key_file = toks.iter().enumerate().find_map(|(i, t)| {
+        t.strip_prefix("--api-key-file=").or_else(|| {
+            (*t == "--api-key-file")
+                .then(|| toks.get(i + 1).copied())
+                .flatten()
+        })
+    });
+    if m.api_key.is_none() {
+        m.api_key = match key_file {
+            Some(f) => read_key(f),
+            None => cfg
+                .api_key
+                .clone()
+                .or_else(|| cfg.api_key_file.as_deref().and_then(read_key)),
+        };
+    }
+    if launch.ignition {
+        return;
+    }
+    // A Hub repository is found through the identity the server reports
+    // (`apply_hyperflare_card`); a path or `MODEL[@VERSION]` is found here.
+    m.path = None;
+    if let Some(reference) = &launch.model {
+        let cache = crate::hyperflare::cache_root(&launch, &cfg, &home, cwd.as_deref());
+        if let Some(core) = crate::hyperflare::resolve_core(reference, cwd.as_deref(), &cache) {
+            let core = resolve_model_path(m.pid, &core, &m.name);
+            apply_hyperflare_core(m, &core);
+        }
+    }
+}
+
+/// Layer count and weight bytes from the core's payload names, and the
+/// experts per layer from its prepared-weight catalog. How many experts a
+/// token takes is recorded nowhere in a core: it stays 0, unknown, unless the
+/// source checkpoint's `config.json` turns up.
+fn apply_hyperflare_core(m: &mut DetectedModel, core: &Path) {
+    m.path = Some(core.to_path_buf());
+    let Some(summary) = crate::hyperflare::read_core(core) else {
+        return;
+    };
+    m.tensors = Some(summary.tensors);
+    if m.gguf.is_none() {
+        let n_experts = crate::hyperflare::read_catalog(core).map_or(0, |c| c.n_experts);
+        m.gguf = Some(GgufInfo {
+            name: m.name.clone(),
+            n_layers: summary.n_layers,
+            n_experts,
+            ..Default::default()
+        });
+    }
+}
+
+/// What a Hyperflare server's `/v1/models` card adds to a detected model:
+/// its context window, whether it takes images, and, by the model identity
+/// it reports, the core in the model cache and the source checkpoint's
+/// `config.json` in the Hugging Face cache (heads, experts, MTP layers).
+pub fn apply_hyperflare_card(m: &mut DetectedModel, card: &crate::hyperflare::Card) {
+    if let Some(n) = card.max_model_len {
+        m.ctx_max = Some(n);
+    }
+    m.vision = card.vision.then(|| Vision {
+        loaded: Some(true),
+        // Sharded or replicated over the model's own cards.
+        place: if m.gpu_indices.is_empty() {
+            Place::Unknown
+        } else {
+            Place::Gpus(m.gpu_indices.clone())
+        },
+    });
+    // The name clients call the model by (`--served-model-name`, else the
+    // core's first alias): better than a file or cache-entry name.
+    if !card.id.is_empty() {
+        m.name = card.id.clone();
+    }
+    let Some(root) = card.root.as_deref() else {
+        return;
+    };
+    let ignition = crate::hyperflare::launch(&m.cmdline).is_some_and(|l| l.ignition);
+    if m.tensors.is_none() && !ignition {
+        if let Some(home) = hyperflare_home(m.pid) {
+            let launch = crate::hyperflare::launch(&m.cmdline).unwrap_or_default();
+            let cwd = process_cwd(m.pid);
+            let cfg = crate::hyperflare::read_config(&crate::hyperflare::config_path(
+                &launch,
+                &home,
+                cwd.as_deref(),
+            ));
+            let cache = crate::hyperflare::cache_root(&launch, &cfg, &home, cwd.as_deref());
+            if let Some(entry) = crate::hyperflare::cache_entry(&cache, root) {
+                apply_hyperflare_core(m, &entry);
+            }
+        }
+    }
+    // A core knows its layers by payload name; the checkpoint it was
+    // prepared from knows the rest, when it is in the Hugging Face cache.
+    if m.gguf.as_ref().map_or(true, |g| g.n_heads == 0) {
+        if let Some(mut info) = checkpoint_config(&[root, &card.id]) {
+            if info.n_layers == 0 {
+                info.n_layers = m.n_layers();
+            }
+            // The checkpoint's quantization is not the core's: a core
+            // prepared from an FP8 checkpoint may serve MXFP4 weights.
+            info.quant = None;
+            if info.n_experts == 0 {
+                info.n_experts = m.n_experts();
+            }
+            if m.ctx_max.is_none() && info.ctx_train > 0 {
+                m.ctx_max = Some(info.ctx_train);
+            }
+            m.gguf = Some(info);
+        }
+    }
+}
+
+/// The `config.json` of the checkpoint a Hyperflare core was prepared from,
+/// from the Hugging Face cache. A core does not record it (its payloads are
+/// opaque and its repository's own `config.json` is a stub without layers,
+/// which is no checkpoint's), and its name is the checkpoint's plus the
+/// packaging: `DeepSeek-V4.1-Flash-1214-SM103-CSF` is a core of
+/// `deepseek-ai/DeepSeek-V4.1-Flash-1214`. So besides the usual lookup (an id,
+/// or an alias that starts one cached repo's name), a cached repo whose whole
+/// name starts the server's name up to a separator counts: the longest such,
+/// when no other is as long.
+fn checkpoint_config(names: &[&str]) -> Option<GgufInfo> {
+    let real = |dir: PathBuf| hf_config_info(&dir).filter(|i| i.n_layers > 0);
+    hf_hub_roots().into_iter().find_map(|hub| {
+        hf_hub_snapshot(&hub, names)
+            .and_then(real)
+            .or_else(|| packaged_snapshot(&hub, names).and_then(real))
+    })
+}
+
+/// A cached repo whose name is the start of a server's name for its model,
+/// up to a separator (see [`checkpoint_config`]).
+fn packaged_snapshot(hub: &Path, names: &[&str]) -> Option<PathBuf> {
+    let needles: Vec<String> = names
+        .iter()
+        .map(|n| n.rsplit('/').next().unwrap_or(n).to_lowercase())
+        .collect();
+    let mut hits: Vec<(usize, PathBuf)> = Vec::new();
+    for e in std::fs::read_dir(hub).ok()?.flatten() {
+        let path = e.path();
+        let Some(repo) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("models--"))
+        else {
+            continue;
+        };
+        let name = repo.rsplit("--").next().unwrap_or(repo).to_lowercase();
+        let starts = needles
+            .iter()
+            .any(|n| alias_fit(&name, n).is_some_and(|(_, whole)| !whole));
+        if name.len() > 3 && starts {
+            hits.push((name.len(), path));
+        }
+    }
+    let best = hits.iter().map(|(len, _)| *len).max()?;
+    let mut fitting = hits.into_iter().filter(|(len, _)| *len == best);
+    let (_, repo) = fitting.next()?;
+    if fitting.next().is_some() {
+        return None;
+    }
+    hub_snapshot(&repo)
 }
 
 /// What only the running process can tell about a KoboldCpp launch: a
@@ -1023,7 +1259,12 @@ pub fn detect_models() -> Vec<DetectedModel> {
         if m.engine == "koboldcpp" {
             apply_kobold_process(m);
         }
-        if let Some(path) = m.path.clone() {
+        if m.engine == "hyperflare" {
+            apply_hyperflare_process(m);
+        }
+        // A Flare core is read by its own payload names, not as a
+        // checkpoint; `ignition debug-serve` serves a checkpoint.
+        if let Some(path) = m.path.clone().filter(|_| !serves_flare_core(m)) {
             // A containerized server reports the model path as seen from
             // its own mount namespace (e.g. /model); re-anchor it through
             // /proc/<pid>/mountinfo so the size (and the GGUF metadata
@@ -1096,7 +1337,7 @@ pub fn detect_models() -> Vec<DetectedModel> {
             "llama.cpp" | "vllm" | "sglang" | "strata" | "maya" | "basalt" | "ninfer"
             | "tensorfold" | "rapid_mlx" | "rustingstrata" | "splash" | "exllamav2"
             | "tabbyapi" | "koboldcpp" | "sonar" | "aphrodite" | "lmdeploy" | "trtllm"
-            | "mistralrs" | "tgi" | "mlx_lm" => 2,
+            | "mistralrs" | "tgi" | "mlx_lm" | "hyperflare" => 2,
             "ollama" => 0,
             _ => 1,
         };
@@ -1243,6 +1484,7 @@ fn looks_like_llm(process_name: &str, cmdline: &str) -> bool {
         || crate::strata::is_native_run(process_name, cmdline)
         || crate::rustingstrata::is_server(process_name, cmdline)
         || crate::splash::is_server(cmdline)
+        || crate::hyperflare::is_server(cmdline)
         || crate::tensorfold::is_server(cmdline)
         // TabbyAPI: `python main.py --config ...` from its checkout or venv.
         || (is_tabby_main(cmdline) && (c.contains("tabby") || c.contains("exllama")))
@@ -1326,6 +1568,8 @@ fn engine_from(process_name: &str, cmdline: &str) -> String {
     let blob = format!("{process_name} {cmdline}").to_lowercase();
     if crate::splash::is_server(cmdline) {
         "splash".into()
+    } else if crate::hyperflare::is_server(cmdline) {
+        "hyperflare".into()
     } else if let Some(engine) = crate::rustingstrata::engine_name(process_name, cmdline) {
         engine.into()
     } else if let Some(engine) = crate::strata::server_engine(cmdline) {
@@ -1688,6 +1932,26 @@ fn parse_cmdline(process_name: &str, cmdline: &str) -> ParsedCmd {
     }
     if parsed.engine == "koboldcpp" {
         apply_kobold_launch(&mut parsed, &crate::koboldcpp::launch(cmdline, None));
+    }
+    if parsed.engine == "hyperflare" {
+        // `flare run CORE` names the core positionally (a file, a cache
+        // entry or a Hub repo); `--served-model-name` wins the name.
+        if let Some(l) = crate::hyperflare::launch(cmdline) {
+            if let Some(model) = &l.model {
+                if parsed.name.is_empty() {
+                    parsed.name = crate::hyperflare::display_name(model);
+                }
+                parsed.path = Some(PathBuf::from(model));
+            }
+            if let Some((host, port)) = &l.bind {
+                if !l.named_host {
+                    parsed.host = connect_host(host);
+                }
+                if !l.named_port {
+                    parsed.port = Some(*port);
+                }
+            }
+        }
     }
     if parsed.engine == "rapid_mlx" {
         if let Some(name) = crate::rapid_mlx::serve_model_name(cmdline) {
@@ -2586,6 +2850,7 @@ pub async fn probe_endpoint(
     let mut model_path: Option<PathBuf> = None;
     let mut ctx_max: Option<usize> = None;
     let mut engine = String::from("vllm");
+    let mut flare_card: Option<crate::hyperflare::Card> = None;
 
     let first_res = http_get(host, port, &models_path, auth).await;
     if matches!(
@@ -2610,6 +2875,13 @@ pub async fn probe_endpoint(
                         .to_string()
                 };
             }
+        }
+        // Hyperflare says `owned_by: "local"`; its `flare` object names it.
+        flare_card = crate::hyperflare::parse_card(&body);
+        if flare_card.is_some() {
+            engine = "hyperflare".to_string();
+            // The root is a model identity, not a path; the card resolves it.
+            model_path = None;
         }
     }
     if engine == "koboldcpp" {
@@ -2678,11 +2950,19 @@ pub async fn probe_endpoint(
     let mut vision: Option<Vision> = None;
     let mut saw_vllm_metrics = false;
     if let Ok(body) = http_get(host, port, "/metrics", auth).await {
+        // Hyperflare answers this `Accept` with its JSON snapshot, and keeps
+        // `/metrics` open when `/v1/models` needs a key.
+        let hyperflare = engine == "hyperflare" || crate::hyperflare::is_metrics(&body);
+        if hyperflare {
+            engine = "hyperflare".to_string();
+        }
         // Strata 0.1.40.2+ answers this request in Prometheus text under
         // vLLM's metric names, so it is recognised before the `vllm:` test
         // and asked again for the JSON document its adapter reads. Older
         // servers send that document whatever is asked.
-        let strata = if crate::strata::is_prometheus_text(&body) {
+        let strata = if hyperflare {
+            None
+        } else if crate::strata::is_prometheus_text(&body) {
             crate::strata::poll_metrics(host, port, auth).await
         } else {
             crate::strata::parse_metrics(&body)
@@ -2702,6 +2982,8 @@ pub async fn probe_endpoint(
             if m.max_context > 0 {
                 ctx_max = Some(m.max_context);
             }
+        } else if hyperflare {
+            // Recognised above.
         } else if body.contains("strata_up") {
             // RustingStrata: Prometheus names `strata_*`, unlike the old
             // Strata's `strata:` samples. Its model list may be empty (the
@@ -2786,7 +3068,7 @@ pub async fn probe_endpoint(
     // has recognised it. /health is served without the key and names the
     // service, the model and the context. The live numbers still need the
     // key, since they come from /metrics.
-    if model_name.is_none() {
+    if model_name.is_none() && engine != "hyperflare" {
         if let Some(h) = crate::rustingstrata::poll_health(host, port, auth).await {
             // Servers that name themselves in `/health` (and answer it
             // without a key) when `/props` is behind a proxy or missing.
@@ -2811,7 +3093,7 @@ pub async fn probe_endpoint(
         }
     }
 
-    if model_name.is_none() && !saw_vllm_metrics {
+    if model_name.is_none() && !saw_vllm_metrics && engine != "hyperflare" {
         let mut got_props = false;
         if let Ok(props) = http_get(host, port, "/props", auth).await {
             if let Some(p) = crate::rustingstrata::parse_props(&props) {
@@ -2862,10 +3144,15 @@ pub async fn probe_endpoint(
         None if engine == "rapid_mlx" => format!("rapid-mlx-{port}"),
         // A chat-page server with no model loaded still answers stats.
         None if engine == "rustingstrata" => format!("rustingstrata-{port}"),
+        // A keyed Hyperflare server's model list is refused; its metrics
+        // are not.
+        None if engine == "hyperflare" => format!("hyperflare-{port}"),
         None => return None,
     };
 
-    if model_path.is_none() {
+    // A Hyperflare model's checkpoint is not what it serves: its core is
+    // found through the card below.
+    if model_path.is_none() && engine != "hyperflare" {
         model_path = cached_snapshot(&final_name);
     }
 
@@ -2899,7 +3186,7 @@ pub async fn probe_endpoint(
 
     let gpu_indices = Vec::new();
 
-    Some(DetectedModel {
+    let mut detected = DetectedModel {
         // Splash's model list says `OWNER/REPO`; its process scan names the
         // repo alone, and both should read alike.
         name: if engine == "splash" {
@@ -2927,7 +3214,11 @@ pub async fn probe_endpoint(
         offload: None,
         vision,
         api_key: None,
-    })
+    };
+    if let Some(card) = &flare_card {
+        apply_hyperflare_card(&mut detected, card);
+    }
+    Some(detected)
 }
 
 /// Probe candidate local ports for running inference servers.
@@ -3149,6 +3440,72 @@ mod tests {
         assert_eq!(model.name, "qwen-test");
         assert_eq!(model.ctx_max, Some(8192));
         assert_eq!(model.port, Some(8080));
+    }
+
+    #[test]
+    fn hyperflare_launch_is_detected() {
+        let cmd = "/usr/local/bin/flare run local-inference-lab/Qwen3.8-Flash-Next-FLARE \
+                   --gpus 0 --host 0.0.0.0 --port 8100";
+        assert!(super::looks_like_llm("flare", cmd));
+        let model = super::parse_cmdline("flare", cmd);
+        assert_eq!(model.engine, "hyperflare");
+        assert_eq!(model.name, "Qwen3.8-Flash-Next-FLARE");
+        assert_eq!(model.port, Some(8100));
+        assert_eq!(model.host, "127.0.0.1");
+        // The served name wins wherever it stands; the port defaults to 8000.
+        let cmd = "flare run --served-model-name model /data/q38/model.safetensors";
+        let model = super::parse_cmdline("flare", cmd);
+        assert_eq!(model.name, "model");
+        assert_eq!(
+            model.path,
+            Some(std::path::PathBuf::from("/data/q38/model.safetensors"))
+        );
+        assert_eq!(model.port, Some(8000));
+        let model = super::parse_cmdline("flare", "flare run org/m --bind 0.0.0.0:8001");
+        assert_eq!(model.port, Some(8001));
+        // Not models: a peer rank, the Orbit controller, a download.
+        for cmd in [
+            "flare run --rank 1 --rendezvous spark1:29600",
+            "flare orbit run org/m --cluster sparks --name model",
+            "flare download org/m --gpus 0",
+            "flare agent",
+        ] {
+            assert!(!super::looks_like_llm("flare", cmd), "{cmd}");
+        }
+        let model = super::parse_cmdline(
+            "python3",
+            "/venv/bin/python3 /venv/bin/ignition debug-serve /ckpt/Qwen3-8B --port 8010",
+        );
+        assert_eq!(model.engine, "hyperflare");
+        assert_eq!(model.name, "Qwen3-8B");
+        assert_eq!(model.port, Some(8010));
+    }
+
+    #[test]
+    fn hyperflare_checkpoint_found_by_packaged_name() {
+        let hub = std::env::temp_dir().join(format!("llmv-hf-packaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&hub);
+        for repo in [
+            "models--deepseek-ai--DeepSeek-V4.1-Flash-1214",
+            "models--local-inference-lab--DeepSeek-V4.1-Flash-1214-lossless-CSF",
+            "models--deepseek-ai--DeepSeek-V4.1",
+        ] {
+            let snap = hub.join(repo).join("snapshots").join("abc");
+            std::fs::create_dir_all(&snap).unwrap();
+            std::fs::write(snap.join("config.json"), "{}").unwrap();
+        }
+        let found =
+            super::packaged_snapshot(&hub, &["DeepSeek-V4.1-Flash-1214-SM103-CSF"]).unwrap();
+        assert!(found.starts_with(hub.join("models--deepseek-ai--DeepSeek-V4.1-Flash-1214")));
+        // The whole name is the forward lookup's, and an unrelated name finds nothing.
+        assert!(super::packaged_snapshot(&hub, &["DeepSeek-V4.1-Flash-1214"]).is_some());
+        assert!(super::packaged_snapshot(&hub, &["Qwen3.8-Flash-Next"]).is_none());
+        // Two orgs' copies of one name: which is the checkpoint is not known.
+        let twin = hub.join("models--someone--DeepSeek-V4.1-Flash-1214/snapshots/abc");
+        std::fs::create_dir_all(&twin).unwrap();
+        std::fs::write(twin.join("config.json"), "{}").unwrap();
+        assert!(super::packaged_snapshot(&hub, &["DeepSeek-V4.1-Flash-1214-SM103-CSF"]).is_none());
+        let _ = std::fs::remove_dir_all(&hub);
     }
 
     #[test]
