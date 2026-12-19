@@ -147,10 +147,15 @@ impl DetectedModel {
     }
 
     /// Whether the model's experts are unknown rather than absent: a
-    /// Hyperflare core known only by its layer payloads (no checkpoint
-    /// `config.json`, so no heads either) may well be a mixture of experts.
+    /// Hyperflare core known only by its layer payloads (no prepared-weight
+    /// catalog showing experts, no checkpoint `config.json`) may well be a
+    /// mixture of experts.
     pub fn experts_unknown(&self) -> bool {
-        self.engine == "hyperflare" && self.gguf.as_ref().map_or(true, |g| g.n_heads == 0)
+        self.engine == "hyperflare"
+            && self
+                .gguf
+                .as_ref()
+                .map_or(true, |g| g.n_heads == 0 && g.n_experts == 0)
     }
 }
 
@@ -586,7 +591,10 @@ fn apply_hyperflare_process(m: &mut DetectedModel) {
     }
 }
 
-/// Layer count and weight bytes from the core's payload names.
+/// Layer count and weight bytes from the core's payload names, and the
+/// experts per layer from its prepared-weight catalog. How many experts a
+/// token takes is recorded nowhere in a core: it stays 0, unknown, unless the
+/// source checkpoint's `config.json` turns up.
 fn apply_hyperflare_core(m: &mut DetectedModel, core: &Path) {
     m.path = Some(core.to_path_buf());
     let Some(summary) = crate::hyperflare::read_core(core) else {
@@ -594,9 +602,11 @@ fn apply_hyperflare_core(m: &mut DetectedModel, core: &Path) {
     };
     m.tensors = Some(summary.tensors);
     if m.gguf.is_none() {
+        let n_experts = crate::hyperflare::read_catalog(core).map_or(0, |c| c.n_experts);
         m.gguf = Some(GgufInfo {
             name: m.name.clone(),
             n_layers: summary.n_layers,
+            n_experts,
             ..Default::default()
         });
     }
@@ -653,6 +663,9 @@ pub fn apply_hyperflare_card(m: &mut DetectedModel, card: &crate::hyperflare::Ca
             // The checkpoint's quantization is not the core's: a core
             // prepared from an FP8 checkpoint may serve MXFP4 weights.
             info.quant = None;
+            if info.n_experts == 0 {
+                info.n_experts = m.n_experts();
+            }
             if m.ctx_max.is_none() && info.ctx_train > 0 {
                 m.ctx_max = Some(info.ctx_train);
             }

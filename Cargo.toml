@@ -20,6 +20,7 @@ chrono = "0.4"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 # llama.cpp's `-ot` tensor patterns are regexes (ECMAScript, searched, not anchored).
 regex = "1"
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 
 # No /proc outside Linux: process list, argv and per-process I/O come from here.
 [target.'cfg(not(target_os = "linux"))'.dependencies]

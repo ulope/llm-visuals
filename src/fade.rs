@@ -128,7 +128,8 @@ impl FadeState {
         if n_layers != self.n_layers || n_experts != self.n_experts {
             self.n_layers = n_layers;
             self.n_experts = n_experts.max(1);
-            self.n_experts_used = n_used.max(1).min(self.n_experts);
+            // 0: the experts per token are not known.
+            self.n_experts_used = n_used.min(self.n_experts);
             self.layer.resize(n_layers, 0.0);
             self.layer_gpu.resize(n_layers, 0);
             self.layer_hist = (0..n_layers)
@@ -187,7 +188,7 @@ impl FadeState {
 
         let n_layers = sample.layer_target.len();
         let n_experts = sample.n_experts.max(1);
-        let n_used = sample.n_experts_used.max(1).min(n_experts);
+        let n_used = sample.n_experts_used.min(n_experts);
         let n_gpus = sample.gpu_util.len().max(1);
         self.resize(n_layers, n_experts, n_used, n_gpus);
         self.n_experts_used = n_used;
@@ -255,8 +256,14 @@ impl FadeState {
                     }
                 }
             }
-        } else if !self.real_routing && sample.processing && sample.token_step != self.last_step {
-            let k = self.n_experts_used.max(1);
+        } else if !self.real_routing
+            && sample.processing
+            && sample.token_step != self.last_step
+            // How many experts a token takes is part of the stand-in's
+            // timing: without it there is nothing to stand in for.
+            && self.n_experts_used > 0
+        {
+            let k = self.n_experts_used;
             for i in 0..n_layers {
                 for e in routed_indices(i, sample.token_step, self.n_experts, k) {
                     if let Some(h) = self.expert[i].get_mut(e) {

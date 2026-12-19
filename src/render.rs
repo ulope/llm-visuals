@@ -1020,7 +1020,11 @@ impl Renderer {
                         segs.push((
                             6,
                             vec![Span::styled(
-                                format!("MoE {}/{}", g.n_experts_used, g.n_experts),
+                                if g.n_experts_used > 0 {
+                                    format!("MoE {}/{}", g.n_experts_used, g.n_experts)
+                                } else {
+                                    format!("MoE {} experts", g.n_experts)
+                                },
                                 st(pal::VIOLET),
                             )],
                         ));
@@ -2684,7 +2688,7 @@ impl Renderer {
         } else if !is_moe {
             " ◆ EXPERTS  dense model ".to_string()
         } else {
-            let mut t = format!(" ◆ EXPERTS  {} of {} per token", f.n_experts_used, n_e);
+            let mut t = format!(" ◆ EXPERTS  {}", per_token(f.n_experts_used, n_e));
             match d.experts {
                 Some(e) if f.real_routing => {
                     t.push_str(&format!(
@@ -2693,6 +2697,8 @@ impl Renderer {
                         e.n_expert.max(n_e)
                     ));
                 }
+                // Nothing to stand in for: the map is drawn unlit.
+                _ if f.n_experts_used == 0 => t.push_str(" · routing not reported"),
                 _ => t.push_str(" · simulated"),
             }
             if per_block > 1 {
@@ -2841,11 +2847,14 @@ impl Renderer {
             )
         });
 
-        let mut title = format!(
-            " ◆ EXPERT LANDSCAPE  {} of {} per token",
-            f.n_experts_used, n_e
-        );
-        title.push_str(if live { " · live" } else { " · simulated" });
+        let mut title = format!(" ◆ EXPERT LANDSCAPE  {}", per_token(f.n_experts_used, n_e));
+        title.push_str(if live {
+            " · live"
+        } else if f.n_experts_used == 0 {
+            " · routing not reported"
+        } else {
+            " · simulated"
+        });
         if grid.per_block > 1 {
             title.push_str(&format!(" · {}/block", grid.per_block));
         }
@@ -3051,7 +3060,7 @@ impl Renderer {
         let bal = live.map(Balance::of);
         let mut title = " ◆ EXPERT BALANCE".to_string();
         if n_e > 1 {
-            title.push_str(&format!("  {} of {} per token", f.n_experts_used, n_e));
+            title.push_str(&format!("  {}", per_token(f.n_experts_used, n_e)));
         }
         let why: Option<Vec<&str>> = if !d.attention.is_empty() {
             Some(vec![
@@ -3065,6 +3074,12 @@ impl Renderer {
             } else {
                 "no expert routing — this model is dense (every token uses every FFN)"
             }])
+        } else if bal.is_none() && d.detected.is_some_and(|m| m.engine == "hyperflare") {
+            Some(vec![
+                "needs the router's hit counts per expert, which Hyperflare does not export.",
+                "",
+                "Without them there is nothing real to measure, so nothing is drawn here.",
+            ])
         } else if bal.is_none() {
             Some(vec![
                 "needs the router's hit counts, which only the patched llama-server reports:",
@@ -4895,7 +4910,11 @@ impl Renderer {
             if g.is_moe() {
                 lines.push(kv(
                     "moe",
-                    format!("{}/{} experts", g.n_experts_used, g.n_experts),
+                    if g.n_experts_used > 0 {
+                        format!("{}/{} experts", g.n_experts_used, g.n_experts)
+                    } else {
+                        format!("{} experts", g.n_experts)
+                    },
                     pal::VIOLET,
                 ));
             }
@@ -6421,12 +6440,22 @@ fn counters_of(ps: Option<&ollama::Status>) -> bool {
     ps.map_or(true, |o| o.counters)
 }
 
-/// What the experts panels say about a Hyperflare core whose source
-/// checkpoint's `config.json` is not in the Hugging Face cache.
+/// `6 of 384 per token`, or `384 per layer` when the model does not say
+/// how many a token takes (a Flare core records its experts, not its top-k).
+fn per_token(k: usize, n: usize) -> String {
+    if k > 0 {
+        format!("{k} of {n} per token")
+    } else {
+        format!("{n} per layer")
+    }
+}
+
+/// What the experts panels say about a Hyperflare core without a
+/// prepared-weight catalog (and no source checkpoint `config.json` found).
 const EXPERTS_UNKNOWN: [&str; 2] = [
-    "expert layout unknown: a Flare core does not record how many experts it routes.",
-    "The checkpoint it was prepared from says so in its config.json; with that file in \
-     the Hugging Face cache (hf download ORG/MODEL config.json) the map is drawn.",
+    "expert layout unknown: this core carries no catalog of its prepared weights, \
+     the only place a core records its experts.",
+    "Whether the model routes experts, and how many, cannot be read from it.",
 ];
 
 /// Hyperflare's own state in the header: asleep (its GPU memory released

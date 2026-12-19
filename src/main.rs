@@ -2708,7 +2708,8 @@ fn fade_sample_from_live(
     kv_buckets: usize,
 ) -> FadeSample {
     let n_layers = detected.map(|d| d.n_layers()).unwrap_or(0);
-    let n_exp_used = detected.map(|d| d.n_experts_used()).unwrap_or(1).max(1);
+    // 0 when the model does not say how many experts a token takes.
+    let n_exp_used = detected.map(|d| d.n_experts_used()).unwrap_or(0);
     let n_exp_total = detected
         .map(|d| d.n_experts())
         .unwrap_or(0)

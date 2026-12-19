@@ -544,6 +544,269 @@ pub fn read_core(path: &Path) -> Option<CoreSummary> {
 }
 
 // ---------------------------------------------------------------------------
+// The core's prepared-weight catalog
+// ---------------------------------------------------------------------------
+
+/// What the core's own catalog of its prepared weights says about the model.
+/// Ignition records every weight view it prepared (`RankBody.prepared_weights`,
+/// usually zstd-compressed) with its name, shape and bytes, for combining and
+/// re-exporting cores. Helios serves without it; a core may lack it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Catalog {
+    /// Routed experts per MoE layer: the leading axis of the routed expert
+    /// weights (`weights.layers[N].routed.gate_up[0]` is `[384, …]` in
+    /// DeepSeek V4.1 Flash, `…moe.experts._impl.w1_fp4` `[512, …]` in
+    /// Qwen3.8 Flash Next), else the router's rows. 0 when it shows none.
+    pub n_experts: usize,
+}
+
+/// Decoded metadata larger than this is not a catalog.
+const MAX_METADATA_BYTES: u64 = 512 << 20;
+
+/// One protobuf field: its number and its varint or length-delimited value.
+enum Field<'a> {
+    Varint(u64),
+    Bytes(&'a [u8]),
+}
+
+/// The fields of one protobuf message, in order. Stops at the first byte it
+/// cannot read: a truncated or foreign message yields what came before.
+struct Fields<'a> {
+    b: &'a [u8],
+}
+
+fn varint(b: &[u8]) -> Option<(u64, usize)> {
+    let mut v = 0u64;
+    for (i, &byte) in b.iter().enumerate().take(10) {
+        v |= u64::from(byte & 0x7f) << (7 * i);
+        if byte < 0x80 {
+            return Some((v, i + 1));
+        }
+    }
+    None
+}
+
+impl<'a> Iterator for Fields<'a> {
+    type Item = (u64, Field<'a>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (key, n) = varint(self.b)?;
+        let rest = &self.b[n..];
+        let (field, consumed) = match key & 7 {
+            0 => {
+                let (v, m) = varint(rest)?;
+                (Field::Varint(v), m)
+            }
+            1 => (Field::Varint(0), 8),
+            5 => (Field::Varint(0), 4),
+            2 => {
+                let (len, m) = varint(rest)?;
+                let end = m.checked_add(usize::try_from(len).ok()?)?;
+                (Field::Bytes(rest.get(m..end)?), end)
+            }
+            _ => return None,
+        };
+        self.b = rest.get(consumed..)?;
+        Some((key >> 3, field))
+    }
+}
+
+fn fields(b: &[u8]) -> Fields<'_> {
+    Fields { b }
+}
+
+/// A repeated `uint64`, packed or not.
+fn push_u64s(out: &mut Vec<u64>, f: &Field) {
+    match f {
+        Field::Varint(v) => out.push(*v),
+        Field::Bytes(mut b) => {
+            while let Some((v, n)) = varint(b) {
+                out.push(v);
+                b = &b[n..];
+            }
+        }
+    }
+}
+
+fn unzstd(frame: &[u8], declared: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    if declared > MAX_METADATA_BYTES {
+        return None;
+    }
+    let mut dec = ruzstd::decoding::StreamingDecoder::new(frame).ok()?;
+    let mut out = Vec::with_capacity(declared as usize);
+    (&mut dec)
+        .take(MAX_METADATA_BYTES + 1)
+        .read_to_end(&mut out)
+        .ok()?;
+    (out.len() as u64 <= MAX_METADATA_BYTES).then_some(out)
+}
+
+/// The tensors of a safetensors file, by name: their byte ranges after the
+/// header.
+fn tensor_ranges(path: &Path) -> Option<(std::fs::File, u64, Vec<(String, u64, u64)>)> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut len = [0u8; 8];
+    f.read_exact(&mut len).ok()?;
+    let n = u64::from_le_bytes(len);
+    if !(2..=64 << 20).contains(&n) {
+        return None;
+    }
+    let mut header = vec![0u8; n as usize];
+    f.read_exact(&mut header).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&header).ok()?;
+    let ranges = v
+        .as_object()?
+        .iter()
+        .filter_map(|(name, meta)| {
+            let o = meta.get("data_offsets")?.as_array()?;
+            Some((name.clone(), o.first()?.as_u64()?, o.get(1)?.as_u64()?))
+        })
+        .collect();
+    Some((f, 8 + n, ranges))
+}
+
+fn read_tensor(
+    f: &mut std::fs::File,
+    base: u64,
+    ranges: &[(String, u64, u64)],
+    name: &str,
+) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let (_, start, end) = ranges.iter().find(|(n, _, _)| n == name)?;
+    let len = end.checked_sub(*start)?;
+    if len > MAX_METADATA_BYTES {
+        return None;
+    }
+    f.seek(SeekFrom::Start(base + start)).ok()?;
+    let mut out = vec![0u8; len as usize];
+    f.read_exact(&mut out).ok()?;
+    Some(out)
+}
+
+/// One rank's catalog bytes from its `RankBody`, decompressed.
+fn rank_catalog(body: &[u8]) -> Option<Vec<u8>> {
+    let mut plain = None;
+    for (n, f) in fields(body) {
+        match (n, f) {
+            (16, Field::Bytes(b)) => plain = Some(b.to_vec()),
+            (17, Field::Bytes(c)) => {
+                let (mut frame, mut decoded) = (None, 0);
+                for (m, g) in fields(c) {
+                    match (m, g) {
+                        (1, Field::Bytes(z)) => frame = Some(z),
+                        (2, Field::Varint(d)) => decoded = d,
+                        _ => {}
+                    }
+                }
+                return unzstd(frame?, decoded);
+            }
+            _ => {}
+        }
+    }
+    plain
+}
+
+/// The expert count and bytes one rank's catalog shows.
+fn read_catalog_views(catalog: &[u8]) -> Catalog {
+    let mut experts: Vec<u64> = Vec::new();
+    let mut routers: Vec<u64> = Vec::new();
+    for (n, f) in fields(catalog) {
+        let (2, Field::Bytes(view)) = (n, f) else {
+            continue;
+        };
+        let (mut name, mut group, mut shape) = ("", "", Vec::new());
+        for (m, g) in fields(view) {
+            match (m, &g) {
+                (1, Field::Bytes(s)) => name = std::str::from_utf8(s).unwrap_or(""),
+                (2, Field::Bytes(s)) => group = std::str::from_utf8(s).unwrap_or(""),
+                (5, _) => push_u64s(&mut shape, &g),
+                _ => {}
+            }
+        }
+        let routed = (name.contains("experts") || name.contains(".routed."))
+            && !name.contains("shared")
+            && !name.contains("draft");
+        if routed && group.starts_with("layer-") && shape.len() >= 3 && shape[0] > 1 {
+            experts.push(shape[0]);
+        } else if shape.len() == 2
+            && !name.contains("draft")
+            && (name.ends_with("router")
+                || name.ends_with("mlp.gate.weight")
+                || name.ends_with("mlp.weight"))
+            && shape[0] > 1
+        {
+            routers.push(shape[0]);
+        }
+    }
+    let mode = |xs: &mut Vec<u64>| {
+        xs.sort_unstable();
+        xs.chunk_by(|a, b| a == b)
+            .max_by_key(|run| run.len())
+            .map_or(0, |run| run[0] as usize)
+    };
+    let n_experts = match mode(&mut experts) {
+        0 => mode(&mut routers),
+        n => n,
+    };
+    Catalog { n_experts }
+}
+
+/// The catalog of the core at `path` (a core directory, its primary or a
+/// packed core): the first rank whose catalog shows the experts. `None` when
+/// the core has no catalog or the file is not a core.
+pub fn read_catalog(path: &Path) -> Option<Catalog> {
+    let primary = match core_dir(path) {
+        Some(dir) => dir.join("model.safetensors"),
+        None => path.to_path_buf(),
+    };
+    let (mut f, base, ranges) = tensor_ranges(&primary)?;
+    let manifest = read_tensor(&mut f, base, &ranges, "flare.manifest")?;
+    let mut found: Option<Catalog> = None;
+    for (n, rank) in fields(&manifest) {
+        let (7, Field::Bytes(rank)) = (n, rank) else {
+            continue;
+        };
+        // A rank's body is inline, or a zstd frame of its own tensor.
+        let (mut body, mut external) = (None, None);
+        for (m, g) in fields(rank) {
+            match (m, g) {
+                (3, Field::Bytes(b)) if !b.is_empty() => body = Some(b.to_vec()),
+                (5, Field::Bytes(e)) => external = Some(e),
+                _ => {}
+            }
+        }
+        let body = match (body, external) {
+            (Some(b), _) => b,
+            (None, Some(e)) => {
+                let (mut sha, mut decoded) = (None, 0);
+                for (m, g) in fields(e) {
+                    match (m, g) {
+                        (1, Field::Bytes(s)) => sha = Some(s),
+                        (3, Field::Varint(d)) => decoded = d,
+                        _ => {}
+                    }
+                }
+                let hex: String = sha?.iter().map(|b| format!("{b:02x}")).collect();
+                let frame = read_tensor(&mut f, base, &ranges, &format!("flare.body.{hex}"))?;
+                unzstd(&frame, decoded)?
+            }
+            _ => continue,
+        };
+        let Some(catalog) = rank_catalog(&body) else {
+            continue;
+        };
+        let c = read_catalog_views(&catalog);
+        if c.n_experts > 0 {
+            return Some(c);
+        }
+        found.get_or_insert(c);
+    }
+    found
+}
+
+// ---------------------------------------------------------------------------
 // GET /v1/models
 // ---------------------------------------------------------------------------
 
@@ -1035,6 +1298,176 @@ mod tests {
         assert_eq!(core.n_layers, 2);
         assert_eq!(core.tensors.total_bytes, 22);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Protobuf encoding, enough for the catalog's messages.
+    fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                return;
+            }
+            out.push(b | 0x80);
+        }
+    }
+    fn pb_bytes(field: u64, b: &[u8], out: &mut Vec<u8>) {
+        pb_varint(field << 3 | 2, out);
+        pb_varint(b.len() as u64, out);
+        out.extend_from_slice(b);
+    }
+    fn pb_u64(field: u64, v: u64, out: &mut Vec<u8>) {
+        pb_varint(field << 3, out);
+        pb_varint(v, out);
+    }
+    fn view(name: &str, group: &str, shape: &[u64]) -> Vec<u8> {
+        let mut v = Vec::new();
+        pb_bytes(1, name.as_bytes(), &mut v);
+        pb_bytes(2, group.as_bytes(), &mut v);
+        let mut packed = Vec::new();
+        for d in shape {
+            pb_varint(*d, &mut packed);
+        }
+        pb_bytes(5, &packed, &mut v);
+        pb_u64(10, shape.iter().product(), &mut v);
+        v
+    }
+    fn zstd(b: &[u8]) -> Vec<u8> {
+        ruzstd::encoding::compress_to_vec(b, ruzstd::encoding::CompressionLevel::Fastest)
+    }
+    /// A primary `model.safetensors` holding `tensors`.
+    fn primary(path: &Path, tensors: &[(&str, Vec<u8>)]) {
+        let mut header = String::from("{\"__metadata__\":{\"format\":\"flare-payload\"}");
+        let mut off = 0;
+        for (name, b) in tensors {
+            header.push_str(&format!(
+                ",\"{name}\":{{\"dtype\":\"U8\",\"shape\":[{}],\"data_offsets\":[{off},{}]}}",
+                b.len(),
+                off + b.len()
+            ));
+            off += b.len();
+        }
+        header.push('}');
+        let mut out = (header.len() as u64).to_le_bytes().to_vec();
+        out.extend_from_slice(header.as_bytes());
+        for (_, b) in tensors {
+            out.extend_from_slice(b);
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn catalog_gives_the_experts_per_layer() {
+        let dir = std::env::temp_dir().join(format!("llmv-catalog-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // DeepSeek's layout: routed expert views, shared and draft experts beside.
+        let mut catalog = Vec::new();
+        for v in [
+            view(
+                "weights.draft_experts[0].routed.gate_up[0]",
+                "misc",
+                &[128, 4608, 2560],
+            ),
+            view(
+                "weights.layers[0].routed.gate_up[0]",
+                "layer-000",
+                &[384, 4608, 2560],
+            ),
+            view(
+                "weights.layers[0].routed.down[0]",
+                "layer-000",
+                &[384, 5120, 1152],
+            ),
+            view(
+                "weights.layers[0].shared.gate_up[0]",
+                "layer-000",
+                &[4608, 5120],
+            ),
+            view(
+                "weights.layers[1].routed.gate_up[0]",
+                "layer-001",
+                &[384, 4608, 2560],
+            ),
+            view(
+                "weights.model.model.layers.0.mlp.weight",
+                "misc",
+                &[384, 5120],
+            ),
+        ] {
+            pb_bytes(2, &v, &mut catalog);
+        }
+        // The rank body carries it compressed; the rank is inline.
+        let mut compressed = Vec::new();
+        pb_bytes(1, &zstd(&catalog), &mut compressed);
+        pb_u64(2, catalog.len() as u64, &mut compressed);
+        let mut rank_body = Vec::new();
+        pb_u64(1, 0, &mut rank_body);
+        pb_bytes(17, &compressed, &mut rank_body);
+        let mut signed = Vec::new();
+        pb_bytes(3, &rank_body, &mut signed);
+        let mut manifest = Vec::new();
+        pb_u64(1, 2, &mut manifest);
+        pb_bytes(7, &signed, &mut manifest);
+        let core = dir.join("ds.safetensors");
+        primary(&core, &[("flare.manifest", manifest)]);
+        assert_eq!(read_catalog(&core), Some(Catalog { n_experts: 384 }));
+
+        // Qwen's layout behind an external rank body, plain catalog; a pool
+        // deployment whose expert views are absent still has its router.
+        let mut catalog = Vec::new();
+        pb_bytes(
+            2,
+            &view("weights.layers[0].moe.router", "layer-000", &[512, 2560]),
+            &mut catalog,
+        );
+        let mut rank_body = Vec::new();
+        pb_bytes(16, &catalog, &mut rank_body);
+        let frame = zstd(&rank_body);
+        let sha = [0xabu8; 32];
+        let mut external = Vec::new();
+        pb_bytes(1, &sha, &mut external);
+        pb_u64(2, frame.len() as u64, &mut external);
+        pb_u64(3, rank_body.len() as u64, &mut external);
+        let mut signed = Vec::new();
+        pb_bytes(5, &external, &mut signed);
+        let mut manifest = Vec::new();
+        pb_bytes(7, &signed, &mut manifest);
+        let qwen = dir.join("qwen");
+        std::fs::create_dir_all(qwen.join("weights")).unwrap();
+        primary(
+            &qwen.join("model.safetensors"),
+            &[
+                ("flare.manifest", manifest),
+                (&format!("flare.body.{}", "ab".repeat(32)), frame),
+            ],
+        );
+        assert_eq!(read_catalog(&qwen), Some(Catalog { n_experts: 512 }));
+
+        // No catalog at all (the gb202 DeepSeek cores): nothing to read.
+        let mut signed = Vec::new();
+        pb_bytes(3, &[8, 0], &mut signed);
+        let mut manifest = Vec::new();
+        pb_bytes(7, &signed, &mut manifest);
+        let bare = dir.join("bare.safetensors");
+        primary(&bare, &[("flare.manifest", manifest)]);
+        assert_eq!(read_catalog(&bare), None);
+        // Not a core.
+        primary(&bare, &[("weights", vec![1, 2, 3])]);
+        assert_eq!(read_catalog(&bare), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "reads a real core's model.safetensors named by HYPERFLARE_CORE"]
+    fn real_core_catalog() {
+        let path = std::env::var("HYPERFLARE_CORE").unwrap();
+        let c = read_catalog(Path::new(&path));
+        eprintln!("{path}: {c:?}");
+        if let Ok(n) = std::env::var("HYPERFLARE_EXPERTS") {
+            // 0: a core without a catalog (or one that shows no experts).
+            assert_eq!(c.map_or(0, |c| c.n_experts), n.parse::<usize>().unwrap());
+        }
     }
 
     #[test]
