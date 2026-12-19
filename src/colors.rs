@@ -257,6 +257,32 @@ impl ColorTheme {
     pub fn map_rgb(&self, intensity: f32) -> (u8, u8, u8) {
         gradient(&self.stops, intensity)
     }
+
+    /// A colour no heat on this theme's map is drawn in, for a second kind
+    /// of activity on the same map (a mover's swaps beside routing): of a few
+    /// saturated candidates, the one farthest from every point of the
+    /// gradient. Amber would hide in `defrag`, orange in `fire`.
+    pub fn apart_rgb(&self) -> (u8, u8, u8) {
+        const CANDIDATES: [(u8, u8, u8); 4] = [
+            (255, 60, 200),
+            (255, 140, 0),
+            (110, 90, 255),
+            (170, 255, 30),
+        ];
+        let dist = |a: (u8, u8, u8), b: (u8, u8, u8)| {
+            let d = |x: u8, y: u8| (x as f32 - y as f32).powi(2);
+            d(a.0, b.0) + d(a.1, b.1) + d(a.2, b.2)
+        };
+        let nearest = |c: (u8, u8, u8)| {
+            (0..=20)
+                .map(|i| dist(c, gradient(&self.stops, i as f32 / 20.0)))
+                .fold(f32::MAX, f32::min)
+        };
+        CANDIDATES
+            .into_iter()
+            .max_by(|a, b| nearest(*a).total_cmp(&nearest(*b)))
+            .unwrap_or(CANDIDATES[0])
+    }
 }
 
 pub fn defrag_theme() -> ColorTheme {
@@ -397,6 +423,27 @@ pub fn next_theme_name(current: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apart_colour_stays_off_every_theme_gradient() {
+        let dist = |a: (u8, u8, u8), b: (u8, u8, u8)| {
+            let d = |x: u8, y: u8| (x as f32 - y as f32).powi(2);
+            (d(a.0, b.0) + d(a.1, b.1) + d(a.2, b.2)).sqrt()
+        };
+        for name in THEME_NAMES {
+            let t = get_theme(name);
+            let c = t.apart_rgb();
+            let nearest = (0..=100)
+                .map(|i| dist(c, t.map_rgb(i as f32 / 100.0)))
+                .fold(f32::MAX, f32::min);
+            assert!(
+                nearest > 90.0,
+                "{name}: {c:?} is {nearest} from its gradient"
+            );
+        }
+        // Not amber on defrag, whose gradient passes through it.
+        assert_ne!(get_theme("defrag").apart_rgb(), (255, 140, 0));
+    }
 
     #[test]
     fn gradient_endpoints_and_midpoint() {

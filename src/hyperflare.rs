@@ -558,6 +558,16 @@ pub struct Catalog {
     /// DeepSeek V4.1 Flash, `…moe.experts._impl.w1_fp4` `[512, …]` in
     /// Qwen3.8 Flash Next), else the router's rows. 0 when it shows none.
     pub n_experts: usize,
+    /// The model layers whose experts live in host memory and are copied
+    /// in by the expert mover (`weights.layers[N].host_tier…`), ascending:
+    /// the mover numbers its layers by their place in this list.
+    pub dynamic_layers: Vec<usize>,
+}
+
+/// `N` from a `…layers[N]…` weight path.
+fn layer_of(name: &str) -> Option<usize> {
+    let rest = &name[name.find("layers[")? + 7..];
+    rest[..rest.find(']')?].parse().ok()
 }
 
 /// Decoded metadata larger than this is not a catalog.
@@ -712,7 +722,18 @@ fn rank_catalog(body: &[u8]) -> Option<Vec<u8>> {
 fn read_catalog_views(catalog: &[u8]) -> Catalog {
     let mut experts: Vec<u64> = Vec::new();
     let mut routers: Vec<u64> = Vec::new();
+    let mut dynamic: Vec<usize> = Vec::new();
+    let mut tiered = |name: &str| {
+        if name.contains("host_tier") {
+            dynamic.extend(layer_of(name));
+        }
+    };
     for (n, f) in fields(catalog) {
+        // Views the catalog cannot retain are still named.
+        if let (3, Field::Bytes(name)) = (n, &f) {
+            tiered(std::str::from_utf8(name).unwrap_or(""));
+            continue;
+        }
         let (2, Field::Bytes(view)) = (n, f) else {
             continue;
         };
@@ -725,6 +746,7 @@ fn read_catalog_views(catalog: &[u8]) -> Catalog {
                 _ => {}
             }
         }
+        tiered(name);
         let routed = (name.contains("experts") || name.contains(".routed."))
             && !name.contains("shared")
             && !name.contains("draft");
@@ -750,7 +772,12 @@ fn read_catalog_views(catalog: &[u8]) -> Catalog {
         0 => mode(&mut routers),
         n => n,
     };
-    Catalog { n_experts }
+    dynamic.sort_unstable();
+    dynamic.dedup();
+    Catalog {
+        n_experts,
+        dynamic_layers: dynamic,
+    }
 }
 
 /// The catalog of the core at `path` (a core directory, its primary or a
@@ -1082,6 +1109,47 @@ impl StreamWindow {
 // Expert mover
 // ---------------------------------------------------------------------------
 
+/// An expert the mover copied into GPU memory: real routing evidence (it was
+/// routed, or predicted to be, while in host memory), though only a sample:
+/// the mover keeps just its last swap, so a poll sees one of however many
+/// happened since the one before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Swap {
+    /// Model layer (the mover's own numbering mapped through the core's
+    /// dynamic layers).
+    pub layer: usize,
+    pub expert: usize,
+    /// The mover's swap count when it was taken: tells one sample from the next.
+    pub seq: u64,
+    /// Swaps since the previous sample, this one included.
+    pub since: u64,
+}
+
+/// Turns the mover's last-swap counter into [`Swap`]s.
+#[derive(Debug, Default)]
+pub struct SwapTracker {
+    prev: Option<u64>,
+}
+
+impl SwapTracker {
+    /// A new sample when the mover swapped since the last scrape and its
+    /// layer can be placed: `dynamic` is [`Catalog::dynamic_layers`].
+    pub fn observe(&mut self, mover: Option<[u64; 8]>, dynamic: &[usize]) -> Option<Swap> {
+        let m = mover?;
+        let (swaps, packed) = (m[0], m[4]);
+        let prev = self.prev.replace(swaps);
+        // The first scrape is a baseline; a drop is a restart.
+        let since = swaps.checked_sub(prev?).filter(|&d| d > 0)?;
+        let layer = *dynamic.get((packed >> 32) as usize)?;
+        Some(Swap {
+            layer,
+            expert: (packed & 0xFFFF_FFFF) as usize,
+            seq: swaps,
+            since,
+        })
+    }
+}
+
 /// The expert mover's hit rate over the last second or more, in the shape
 /// of Maya's expert tiers: the share of routed experts found in HBM, and
 /// the experts it swapped in per generated token.
@@ -1411,7 +1479,13 @@ mod tests {
         pb_bytes(7, &signed, &mut manifest);
         let core = dir.join("ds.safetensors");
         primary(&core, &[("flare.manifest", manifest)]);
-        assert_eq!(read_catalog(&core), Some(Catalog { n_experts: 384 }));
+        assert_eq!(
+            read_catalog(&core),
+            Some(Catalog {
+                n_experts: 384,
+                dynamic_layers: vec![]
+            })
+        );
 
         // Qwen's layout behind an external rank body, plain catalog; a pool
         // deployment whose expert views are absent still has its router.
@@ -1421,6 +1495,15 @@ mod tests {
             &view("weights.layers[0].moe.router", "layer-000", &[512, 2560]),
             &mut catalog,
         );
+        // Host-tier layers are named among the views it could not retain.
+        for name in [
+            "weights.layers[11].host_tier.weights.gate_up[1]",
+            "weights.layers[2].host_tier.weights.down[1]",
+            "weights.layers[2].host_tier.weights.gate_up[1]",
+            "weights.layers[0].routed.gate_up[1]",
+        ] {
+            pb_bytes(3, name.as_bytes(), &mut catalog);
+        }
         let mut rank_body = Vec::new();
         pb_bytes(16, &catalog, &mut rank_body);
         let frame = zstd(&rank_body);
@@ -1442,7 +1525,13 @@ mod tests {
                 (&format!("flare.body.{}", "ab".repeat(32)), frame),
             ],
         );
-        assert_eq!(read_catalog(&qwen), Some(Catalog { n_experts: 512 }));
+        assert_eq!(
+            read_catalog(&qwen),
+            Some(Catalog {
+                n_experts: 512,
+                dynamic_layers: vec![2, 11]
+            })
+        );
 
         // No catalog at all (the gb202 DeepSeek cores): nothing to read.
         let mut signed = Vec::new();
@@ -1561,6 +1650,36 @@ mod tests {
         assert_eq!(tiers.vram_hit, Some(0.9));
         assert_eq!(tiers.promo, Some(0.5));
         assert_eq!(tiers.hit_history, vec![0.9]);
+    }
+
+    #[test]
+    fn swaps_are_placed_on_model_layers() {
+        // The mover's layer 1 is the second dynamic layer: model layer 11.
+        let dynamic = [2, 11, 16];
+        let mover = |swaps: u64, layer: u64, expert: u64| {
+            Some([swaps, 0, 0, 0, layer << 32 | expert, 0, 0, 0])
+        };
+        let mut t = SwapTracker::default();
+        assert_eq!(t.observe(mover(10, 1, 213), &dynamic), None, "baseline");
+        assert_eq!(t.observe(mover(10, 1, 213), &dynamic), None, "no new swap");
+        assert_eq!(
+            t.observe(mover(25, 1, 213), &dynamic),
+            Some(Swap {
+                layer: 11,
+                expert: 213,
+                seq: 25,
+                since: 15
+            })
+        );
+        // A layer the core does not list cannot be placed.
+        assert_eq!(t.observe(mover(26, 7, 3), &dynamic), None);
+        // A restart rewinds the count: a new baseline.
+        assert_eq!(t.observe(mover(2, 0, 5), &dynamic), None);
+        assert_eq!(
+            t.observe(mover(3, 0, 5), &dynamic).map(|s| s.layer),
+            Some(2)
+        );
+        assert_eq!(t.observe(None, &dynamic), None);
     }
 
     #[test]

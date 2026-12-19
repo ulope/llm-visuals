@@ -2697,7 +2697,10 @@ impl Renderer {
                         e.n_expert.max(n_e)
                     ));
                 }
-                // Nothing to stand in for: the map is drawn unlit.
+                // Nothing to stand in for: only the mover's swaps light it.
+                _ if f.n_experts_used == 0 && f.swaps_seen => {
+                    t.push_str(" · mover swaps, not routing")
+                }
                 _ if f.n_experts_used == 0 => t.push_str(" · routing not reported"),
                 _ => t.push_str(" · simulated"),
             }
@@ -2710,18 +2713,28 @@ impl Renderer {
             t.push(' ');
             t
         };
-        let legend = Line::from(vec![
-            Span::styled(
-                " colour = time since routed  ",
-                Style::default().fg(pal::c(pal::TEXT_MUTED)),
-            ),
-            Span::styled("█", Style::default().fg(self.theme.map_intensity(1.0))),
-            Span::styled("█", Style::default().fg(self.theme.map_intensity(0.6))),
-            Span::styled("█", Style::default().fg(self.theme.map_intensity(0.3))),
-            Span::styled("█", Style::default().fg(self.theme.map_intensity(0.1))),
-            Span::styled(" now→cold ", Style::default().fg(pal::c(pal::TEXT_MUTED))),
-        ])
-        .right_aligned();
+        // A mover's swaps (Hyperflare) are drawn in a colour of their own,
+        // one no heat on this theme's map uses.
+        let swap_rgb = self.theme.apart_rgb();
+        let cold_rgb = self.theme.map_rgb(0.0);
+        let muted = Style::default().fg(pal::c(pal::TEXT_MUTED));
+        let mut legend_spans = Vec::new();
+        if f.swaps_seen {
+            legend_spans.push(Span::styled(" █", Style::default().fg(pal::c(swap_rgb))));
+            legend_spans.push(Span::styled(" swapped in ", muted));
+        }
+        // Without routing (or a stand-in for it) no block is lit by it.
+        if f.real_routing || f.n_experts_used > 0 {
+            legend_spans.extend([
+                Span::styled(" colour = time since routed  ", muted),
+                Span::styled("█", Style::default().fg(self.theme.map_intensity(1.0))),
+                Span::styled("█", Style::default().fg(self.theme.map_intensity(0.6))),
+                Span::styled("█", Style::default().fg(self.theme.map_intensity(0.3))),
+                Span::styled("█", Style::default().fg(self.theme.map_intensity(0.1))),
+                Span::styled(" now→cold ", muted),
+            ]);
+        }
+        let legend = Line::from(legend_spans).right_aligned();
         let (block, _) = with_right(panel(&title, pal::VIOLET), &title, legend, area);
         let mut inner = block.inner(area);
         frame.render_widget(block, area);
@@ -2777,6 +2790,25 @@ impl Renderer {
             }
             m
         };
+        let swap_heat = |slot: usize, b: usize| -> f32 {
+            let l0 = slot * layers_per_slot;
+            let l1 = (l0 + layers_per_slot).min(n_l);
+            let e0 = b * per_block;
+            let e1 = (e0 + per_block).min(n_e);
+            (l0..l1)
+                .filter_map(|l| f.swap.get(l))
+                .flat_map(|row| row.get(e0..e1).unwrap_or(&[]))
+                .fold(0.0f32, |m, &v| m.max(v))
+        };
+        // The hotter of the two decides a block's colour.
+        let colour = |slot: usize, b: usize| {
+            let (h, w) = (heat(slot, b), swap_heat(slot, b));
+            if w > 0.02 && w >= h {
+                pal::c(pal::lerp_rgb(cold_rgb, swap_rgb, 0.35 + 0.65 * w))
+            } else {
+                self.theme.map_intensity(h)
+            }
+        };
         let gap_style = Style::default().bg(pal::c(pal::chrome().bg));
         let mut lines: Vec<Line> = Vec::with_capacity(h);
         let text_rows = if half { (n_slots + 1) / 2 } else { n_slots };
@@ -2789,14 +2821,15 @@ impl Renderer {
                 Style::default().fg(pal::c(pal::TEXT_MUTED)),
             )];
             for b in 0..n_blocks {
-                let ht = heat(top, b);
                 let style = if half {
-                    let hb = if bot < n_slots { heat(bot, b) } else { 0.0 };
-                    Style::default()
-                        .fg(self.theme.map_intensity(ht))
-                        .bg(self.theme.map_intensity(hb))
+                    let below = if bot < n_slots {
+                        colour(bot, b)
+                    } else {
+                        self.theme.map_intensity(0.0)
+                    };
+                    Style::default().fg(colour(top, b)).bg(below)
                 } else {
-                    Style::default().bg(self.theme.map_intensity(ht))
+                    Style::default().bg(colour(top, b))
                 };
                 let ch = if half { "▀" } else { " " };
                 spans.push(Span::styled(ch.repeat(bw), style));
@@ -2877,6 +2910,11 @@ impl Renderer {
                 Span::styled("█", Style::default().fg(self.theme.map_intensity(0.3))),
                 Span::styled(" routed now→cold ", muted),
             ])
+        } else if f.n_experts_used == 0 {
+            Line::from(Span::styled(
+                " no hit counts, no routing: nothing to stand up ",
+                muted,
+            ))
         } else {
             Line::from(Span::styled(
                 " no /experts: heights unknown, picks are a stand-in ",
@@ -6848,6 +6886,7 @@ mod tests {
             kv_alloc_frac: vec![0.1],
             model_owned: vec![true],
             split_unknown: false,
+            expert_swap: None,
             ctx_used: 100,
             ctx_max: 4096,
             n_experts: n_e,

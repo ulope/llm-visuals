@@ -404,6 +404,7 @@ impl SglangAdapter {
             hyperflare: None,
             engine_generated: None,
             engine_prefilled: None,
+            expert_swap: None,
         };
 
         // (generated_total, steps_total) so the caller can apply

@@ -182,6 +182,9 @@ pub struct LiveStats {
     /// totals instead. `None` where the per-request counters are the rates.
     pub engine_generated: Option<u64>,
     pub engine_prefilled: Option<u64>,
+    /// The expert a mover last copied into GPU memory, when it swapped since
+    /// the previous poll (Hyperflare's `sm103_expert_mover`). `None` otherwise.
+    pub expert_swap: Option<crate::hyperflare::Swap>,
 }
 
 /// Per-request decode count when `/slots` does not carry `n_decoded`.
@@ -518,6 +521,7 @@ pub fn parse_slots(body: &str) -> Option<LiveStats> {
         hyperflare: None,
         engine_generated: None,
         engine_prefilled: None,
+        expert_swap: None,
     })
 }
 

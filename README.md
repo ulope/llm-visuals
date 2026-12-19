@@ -911,6 +911,7 @@ while the key row shortens its own labels. Truecolor is auto-detected with a
 | cache hit | llama.cpp: `n_prompt_tokens_cache / n_prompt_tokens`. vLLM: the window's `prefix_cache_hits_total / prefix_cache_queries_total` delta — exact even when several requests share the poll window, since both counters move in the same scheduler step; a request row whose window held more than one request shows its own cached count as `—` instead of a blend. SGLang without `--enable-metrics` is unknown (shown as "—"). Strata: the finished request's `reused`, unknown ("—") while it runs. Splash: the change in `cache.reused_tokens` over the poll window in which the request started alone, else unknown ("—"). Hyperflare: as vLLM, from `flare_cache_reused_tokens_total` + `flare_host_cache_reused_tokens_total` (GPU checkpoints and host-store restores) over `flare_cache_lookup_tokens_total` |
 | expert tiers (Maya) | `tiers.now` from JSON `GET /metrics`: `vram_hit` (share of routed experts resident in VRAM), `ram_fetch`, `disk`, `promo`, `cpu` (experts per token), and `vram_used` / `vram_slots`, `ram_used` / `ram_slots`; the sparkline is `tiers.history`'s `vram_hit` |
 | RAM GB/s (Hyperflare) | measured, not estimated: the change per second of the `sm103_expert_mover` worker's bytes copied plus `flare_async_transfer_bytes_host_to_dev_total`, the weights the server copied from host RAM to its GPUs, over windows of at least a second |
+| expert map swaps (Hyperflare) | the `sm103_expert_mover` worker's packed last swap (`flare_persistent_worker_counter` index 4: mover layer << 32 \| expert), taken when its swap count (index 0) moved since the previous poll; the mover's layer is the Nth of the core's host-tier layers in the prepared-weight catalog. One swap sampled per poll |
 | expert tiers (Hyperflare) | the `sm103_expert_mover` persistent worker's counters (`flare_persistent_worker_counter`), over windows of at least a second: VRAM hit = Δhits / (Δhits + Δmisses), promoted = Δswaps completed / Δgenerated tokens. Only cores that tier their experts through that worker report it |
 | request log | one record per `id_task`; averages from accumulated deltas |
 | util, VRAM, power, °C, clocks, fan, PCIe link | NVIDIA in-process NVML (`nvidia-smi --query-gpu=…` fallback), Intel `xpu-smi --query-gpu=…`, or Linux amdgpu sysfs and hwmon, every poll. NVIDIA additionally reports the memory temperature — NVML field value 82 on the in-process path, `temperature.memory` on the CLI one — shown as `mem 71°` beside the die temperature on cards whose driver reports the sensor (HBM parts such as the CMP 170HX it was verified on); it reads blank elsewhere. The clocks-event reasons badge is NVML `nvmlDeviceGetCurrentClocksEventReasons` (`…ClocksThrottleReasons` on drivers that predate the rename) in process, and `clocks_event_reasons.active` (else `clocks_throttle_reasons.active`) on the CLI, a bitmask decoded per `nvml.h`. On Intel, fan speed is the `xe` driver's hwmon tachometer (RPM); utilization that samples ~0 while clocks are boosted is reconstructed from the clock ratio and marked `~`; PCIe link and an unsupported temperature read blank. Unified-memory parts (NVIDIA GB10 / DGX Spark) report no device memory, fan or memory-busy counter at all: NVML stays the backend for the fields that *do* answer, and the memory bar relabels itself (see `VRAM weights vs KV` and Troubleshooting). AMD APUs (BC-250 / Cyan Skillfish, Strix Halo) are unified too but *measured*: the driver reports a 512 MiB VRAM carve-out plus a GTT heap spanning the shared RAM pool, and the backend shows the sum of both heaps as the `UNIFIED` pool — the same figures nvtop prints for an integrated GPU |
@@ -1519,7 +1520,17 @@ experts through the
 `sm103_expert_mover` persistent worker, the expert panel leads with an EXPERT
 TIERS row: the share of routed experts found in GPU memory and the experts
 swapped in per generated token. Hyperflare does not export which experts each
-layer routed, so the expert map is the labelled stand-in.
+layer routed, but the mover keeps the layer and expert of its last swap: on
+every poll that finds new swaps, that expert lights on the expert map
+(the dashboard panel and `m`) in a colour of its own, chosen per theme so no
+heat on that theme's map is drawn in it (magenta on `defrag`), and cools over
+about 1.5 s. The mover numbers its layers among the core's host-tier layers
+(`weights.layers[N].host_tier…` in the prepared-weight catalog), so `L09` on
+Hyperflare's dashboard is model layer 16 of DeepSeek V4.1 Flash on a GB300;
+pinned layers never light. It is a sample, not the traffic: one swap per poll
+of the 70 or so a second the mover reports, so the map shows where swaps land,
+not how many. The title then reads `mover swaps, not routing`; the 3D
+landscape (`e`) does not draw them.
 
 `/v1/models` needs the serving key when one is set: the dashboard reads
 `--api-key-file` (relative to the server's working directory), else

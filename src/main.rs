@@ -804,6 +804,20 @@ async fn poll_server(
         let mut adapter = vllm::VllmAdapter::new();
         let mut mover = hyperflare::MoverWindow::default();
         let mut stream = hyperflare::StreamWindow::default();
+        // Where the mover's layers sit in the model: from the core's
+        // catalog, read once, off the async workers (it is a file read and
+        // a decompression).
+        let dynamic_layers = match model.path.clone() {
+            Some(path) => tokio::task::spawn_blocking(move || {
+                hyperflare::read_catalog(&path).map(|c| c.dynamic_layers)
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let mut swaps = hyperflare::SwapTracker::default();
         let mut ctx_max = model.ctx_max.unwrap_or(0);
         let mut prefill_chunk = 0usize;
         let mut card_due = Instant::now();
@@ -827,6 +841,7 @@ async fn poll_server(
                 stats.n_slots = scrape.status.slots as usize;
                 stats.slots_busy = scrape.status.active as usize;
                 stats.tiers = mover.observe(&scrape, Instant::now());
+                stats.expert_swap = swaps.observe(scrape.mover, &dynamic_layers);
                 // The engine-wide counters give the rates: the request the
                 // adapter follows is re-anchored at every completion.
                 stats.engine_generated = Some(scrape.counters.generation_total.max(0.0) as u64);
@@ -2880,6 +2895,7 @@ fn fade_sample_from_live(
         kv_alloc_frac,
         model_owned,
         split_unknown,
+        expert_swap: live.expert_swap.map(|w| (w.layer, w.expert, w.seq)),
         ctx_used: used,
         ctx_max,
         n_experts: n_exp_total,
